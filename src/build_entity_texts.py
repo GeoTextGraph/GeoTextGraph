@@ -1,0 +1,260 @@
+"""Build Qwen input texts for US DBpedia entities with coordinates.
+
+Run from the repository root:
+    python src/build_entity_texts.py
+    python src/build_entity_texts.py --neighbours-of ignore/embeddings/qwen3-0.6b_usa_geo/entities.parquet \
+        --out ignore/embeddings/qwen3-0.6b_usa_geo_neighbours/entities.parquet
+
+The second form selects graph neighbours outside the core set instead: entities linked
+by a place relation to at least two distinct core entities, excluding hub nodes.
+
+Field definitions are documented in docs/entity_text_fields.md.
+"""
+import argparse
+import hashlib
+import json
+import re
+from collections import Counter, defaultdict
+from pathlib import Path
+from urllib.parse import unquote
+
+import pandas as pd
+
+DBR = "http://dbpedia.org/resource/"
+DBO = "http://dbpedia.org/ontology/"
+LAT = b"<http://www.w3.org/2003/01/geo/wgs84_pos#lat>"
+LONG = b"<http://www.w3.org/2003/01/geo/wgs84_pos#long>"
+COUNTRY_US = b"<http://dbpedia.org/ontology/country> <http://dbpedia.org/resource/United_States> "
+DBO_TYPE = b"<http://dbpedia.org/ontology/type>"
+LITERAL = re.compile(rb'^<([^>]+)> <([^>]+)> "((?:[^"\\]|\\.)*)"(?:\^\^<([^>]+)>|@(\S+))? \.')
+LITERAL_PREDICATES = {
+    DBO + "populationTotal",
+    DBO + "elevation",
+    DBO + "areaTotal",
+    DBO + "foundingYear",
+    DBO + "foundingDate",
+}
+COORDINATES = re.compile(
+    r"\(?\s*\d{1,3}(?:\.\d+)?°\s*(?:\d{1,2}(?:\.\d+)?′\s*)?(?:\d{1,2}(?:\.\d+)?″\s*)?[NSEW]\b[^)]*?\)?(?=[\s,;.]|$)"
+)
+# A sentence ends at ./!/? followed by whitespace and a capital letter, or directly by
+# a capitalized word after a lower-case letter, which repairs abstracts such as
+# "census.William" where DBpedia lost the space.
+SENTENCE_BREAK = re.compile(r"(?<=[.!?])\s+(?=[A-Z])|(?<=[a-z]\.)(?=[A-Z][a-z])")
+ABBREVIATIONS = ("St.", "Mt.", "Ft.", "U.S.", "D.C.", "Inc.", "Co.", "Jr.", "Sr.", "No.", "Dr.")
+SERIALIZATION_VERSION = "rich-no-coordinates-v1"
+PLACE_RELATIONS = {
+    DBO + name for name in (
+        "isPartOf", "location", "city", "district", "locationCity", "nearestCity", "region",
+        "countySeat", "largestCity", "capital", "county", "state", "municipality", "borough",
+        "principalArea", "ground", "headquarter", "campus",
+    )
+}
+HUBS = {
+    DBR + name for name in (
+        "United_States", "Eastern_Time_Zone", "Central_Time_Zone", "Mountain_Time_Zone", "Pacific_Time_Zone",
+    )
+}
+MIN_CORE_LINKS = 2
+
+
+def triples(path):
+    with open(path, "rb") as stream:
+        for line in stream:
+            if not line.startswith(b"#"):
+                yield line
+
+
+def iri(term):
+    return term[1:term.index(b">")].decode("utf-8")
+
+
+def resource_name(uri):
+    return unquote(uri[len(DBR):]).replace("_", " ")
+
+
+def class_words(uri):
+    text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", uri[len(DBO):])
+    return text[:1] + text[1:].lower()
+
+
+def number(value):
+    try:
+        return float(value)
+    except ValueError:
+        return None
+
+
+def first_sentences(text, count=2):
+    text = re.sub(r"\s{2,}", " ", COORDINATES.sub("", text)).strip()
+    sentences, current = [], ""
+    for piece in SENTENCE_BREAK.split(text):
+        current = f"{current} {piece}" if current else piece
+        if current.endswith(ABBREVIATIONS):
+            continue
+        sentences.append(current)
+        current = ""
+        if len(sentences) == count:
+            break
+    if current and len(sentences) < count:
+        sentences.append(current)
+    return " ".join(sentences)
+
+
+def select_entities(data):
+    lat, long_, us = set(), set(), set()
+    for line in triples(data / "geo_coordinates_mappingbased_en.ttl"):
+        subject, predicate, _ = line.split(b" ", 2)
+        if predicate == LAT:
+            lat.add(subject)
+        elif predicate == LONG:
+            long_.add(subject)
+    for line in triples(data / "mappingbased_objects_en.ttl"):
+        if COUNTRY_US in line:
+            us.add(line.split(b" ", 1)[0])
+    return {iri(subject) for subject in us & lat & long_}
+
+
+def select_neighbours(data, core):
+    """Entities outside the core linked by a place relation to at least two core entities."""
+    links = defaultdict(set)
+    for line in triples(data / "mappingbased_objects_en.ttl"):
+        subject, predicate, obj = line.split(b" ", 2)
+        if not obj.startswith(b"<"):
+            continue
+        relation = iri(predicate)
+        if relation not in PLACE_RELATIONS:
+            continue
+        source, target = iri(subject), iri(obj)
+        if source in core and target not in core:
+            other, inner = target, source
+        elif target in core and source not in core:
+            other, inner = source, target
+        else:
+            continue
+        if other.startswith(DBR) and other not in HUBS:
+            links[other].add(inner)
+    return {entity for entity, inner in links.items() if len(inner) >= MIN_CORE_LINKS}
+
+
+def collect(data, entities):
+    kinds = defaultdict(list)
+    for line in triples(data / "mappingbased_objects_en.ttl"):
+        subject, predicate, obj = line.split(b" ", 2)
+        if predicate == DBO_TYPE and obj.startswith(b"<"):
+            entity = iri(subject)
+            if entity in entities:
+                kinds[entity].append(iri(obj))
+
+    # Classes are ordered by how many DBpedia entities have them: a superclass always
+    # has at least as many instances as its subclass, so rarer means more specific.
+    types = defaultdict(list)
+    class_count = Counter()
+    for name in ("instance_types_en.ttl", "instance_types_transitive_en.ttl"):
+        for line in triples(data / name):
+            subject, _, obj = line.split(b" ", 2)
+            cls = iri(obj)
+            local = cls[len(DBO):]
+            if not (cls.startswith(DBO) and local and "%" not in local and "/" not in local):
+                continue
+            class_count[cls] += 1
+            entity = iri(subject)
+            if entity in entities and cls not in types[entity]:
+                types[entity].append(cls)
+
+    literals = defaultdict(lambda: defaultdict(list))
+    for line in triples(data / "mappingbased_literals_en.ttl"):
+        match = LITERAL.match(line)
+        if not match:
+            continue
+        entity = match.group(1).decode("utf-8")
+        predicate = match.group(2).decode("utf-8")
+        if entity in entities and predicate in LITERAL_PREDICATES:
+            literals[entity][predicate].append(match.group(3).decode("utf-8", "replace"))
+
+    abstracts = {}
+    for line in triples(data / "short_abstracts_en.ttl"):
+        match = LITERAL.match(line)
+        if match:
+            entity = match.group(1).decode("utf-8")
+            if entity in entities:
+                abstracts[entity] = json.loads(b'"' + match.group(3) + b'"')
+    return kinds, types, class_count, literals, abstracts
+
+
+def first_literal(values, *predicates):
+    for predicate in predicates:
+        if values.get(DBO + predicate):
+            return values[DBO + predicate][0]
+    return None
+
+
+def serialize(entity, kinds, types, literals, abstracts, class_count):
+    ordered = sorted(types[entity], key=lambda cls: (class_count[cls], cls))
+    type_names = [class_words(cls) for cls in ordered]
+    lines = [f"Name: {resource_name(entity)}", f"Type: {', '.join(type_names)}"]
+
+    known = {name.lower() for name in type_names}
+    kind = [resource_name(uri) for uri in kinds.get(entity, []) if uri.startswith(DBR)]
+    kind = [name for name in dict.fromkeys(kind) if name.lower() not in known]
+    if kind:
+        lines.append(f"Kind: {', '.join(kind)}")
+
+    values = literals.get(entity, {})
+    population = number(first_literal(values, "populationTotal") or "")
+    if population is not None:
+        lines.append(f"Population: {int(population)}")
+    elevation = number(first_literal(values, "elevation") or "")
+    if elevation is not None:
+        lines.append(f"Elevation: {round(elevation)} m")
+    area = number(first_literal(values, "areaTotal") or "")
+    if area is not None:
+        lines.append(f"Area: {area / 1e6:.1f} km²")
+    founded = first_literal(values, "foundingYear", "foundingDate")
+    if founded and re.match(r"\d{4}", founded):
+        lines.append(f"Established: {founded[:4]}")
+    if entity in abstracts:
+        description = first_sentences(abstracts[entity])
+        if description:
+            lines.append(f"Description: {description}")
+    return "\n".join(lines)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--data", type=Path, default=Path("data/dbpedia"))
+    parser.add_argument("--out", type=Path, default=Path("ignore/embeddings/qwen3-0.6b_usa_geo/entities.parquet"))
+    parser.add_argument("--neighbours-of", type=Path,
+                        help="entities.parquet of the core set; select its outside neighbours instead.")
+    args = parser.parse_args()
+
+    if args.neighbours_of:
+        core = set(pd.read_parquet(args.neighbours_of)["entity"])
+        entities = select_neighbours(args.data, core)
+        print(f"Selected {len(entities)} neighbours of {len(core)} core entities", flush=True)
+    else:
+        entities = select_entities(args.data)
+        print(f"Selected {len(entities)} entities", flush=True)
+    kinds, types, class_count, literals, abstracts = collect(args.data, entities)
+
+    rows = []
+    for entity in sorted(entities):
+        text = serialize(entity, kinds, types, literals, abstracts, class_count)
+        rows.append({
+            "entity": entity,
+            "text": text,
+            "text_sha1": hashlib.sha1(text.encode("utf-8")).hexdigest(),
+        })
+    frame = pd.DataFrame(rows)
+    frame.insert(0, "row", range(len(frame)))
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    frame.to_parquet(args.out, index=False)
+
+    fields = Counter(line.split(":", 1)[0] for text in frame["text"] for line in text.split("\n"))
+    print(f"Wrote {len(frame)} texts to {args.out}")
+    print("Field coverage:", dict(fields))
+    print("Serialization:", SERIALIZATION_VERSION)
+
+
+if __name__ == "__main__":
+    main()
