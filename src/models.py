@@ -77,10 +77,10 @@ class Aggregate(torch.autograd.Function):
 def scatter_softmax(logits, index, num_nodes):
     heads = logits.shape[1]
     expanded = index[:, None].expand(-1, heads)
-    maximum = torch.full((num_nodes, heads), -math.inf, dtype=logits.dtype)
+    maximum = torch.full((num_nodes, heads), -math.inf, dtype=logits.dtype, device=logits.device)
     maximum = maximum.scatter_reduce(0, expanded, logits.detach(), "amax", include_self=True)
     exp = torch.exp(logits - maximum[index])
-    total = torch.zeros(num_nodes, heads, dtype=logits.dtype).index_add(0, index, exp)
+    total = torch.zeros(num_nodes, heads, dtype=logits.dtype, device=logits.device).index_add(0, index, exp)
     return exp / total[index]
 
 
@@ -106,7 +106,8 @@ class RelationAttention(nn.Module):
         alpha = nn.functional.dropout(alpha, self.dropout, self.training)
         out = Aggregate.apply(alpha, v, src, dst)
         count = len(relations)
-        per_relation = torch.zeros(n * count, h, dtype=x.dtype).index_add(0, dst * count + edge_type, alpha)
+        per_relation = torch.zeros(n * count, h, dtype=x.dtype, device=x.device)
+        per_relation = per_relation.index_add(0, dst * count + edge_type, alpha)
         out = out + torch.einsum("nrh,rhd->nhd", per_relation.view(n, count, h), r)
         return out.reshape(n, h * d)
 
@@ -142,6 +143,10 @@ class EntityGraphEncoder(nn.Module):
         src = torch.cat([edge_index[0], edge_index[1]])
         dst = torch.cat([edge_index[1], edge_index[0]])
         types = torch.cat([edge_type, edge_type + self.num_relations])
+        return self.propagate(features, src, dst, types)
+
+    def propagate(self, features, src, dst, types):
+        """The same with explicit directed messages, e.g. from a sampled part of the graph."""
         relations = self.relation_embeddings.weight
         x = self.input_norm(features)
         for block in self.blocks:
