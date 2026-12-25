@@ -1,4 +1,4 @@
-"""Build Qwen input texts for US or European DBpedia entities with coordinates.
+"""Build Qwen input texts for DBpedia entities: US or European places with coordinates, or the whole world.
 
 Run from the repository root:
     python src/build_entity_texts.py
@@ -10,6 +10,10 @@ by a place relation to at least two distinct core entities, excluding hub nodes.
 
 Add --region europe to both forms for Europe: entities linked to a European country whose
 coordinates lie in Europe. Russia counts only west of 60 degrees east.
+
+Use --region world for every entity with a short abstract or a DBpedia ontology type, with
+or without coordinates. Helper nodes such as Person__1 are left out. The output then also
+has latitude and longitude columns, empty where DBpedia has no coordinates.
 
 Field definitions are documented in docs/entity_text_fields.md.
 """
@@ -75,6 +79,7 @@ EUROPEAN_COUNTRIES = {
 # and the nodes too general to be useful graph neighbours.
 REGIONS = {
     "usa": {"countries": {DBR + "United_States"}, "box": None, "hubs": HUBS},
+    "world": {"countries": None, "box": None, "hubs": set()},
     "europe": {
         "countries": EUROPEAN_COUNTRIES,
         "box": (34, 82, -32, 60),
@@ -146,6 +151,38 @@ def select_entities(data, region):
         print(f"Dropped {len(selected) - len(inside)} linked entities with coordinates outside the region", flush=True)
         selected = inside
     return {iri(subject) for subject in selected}
+
+
+HELPER_NODE = re.compile(r"__\d+$")
+
+
+def select_world(data):
+    """Every entity with a short abstract or a DBpedia ontology type, except helper nodes."""
+    selected = set()
+    for line in triples(data / "short_abstracts_en.ttl"):
+        if line.startswith(b"<" + DBR.encode()):
+            selected.add(iri(line))
+    print(f"{len(selected):,} entities with an abstract", flush=True)
+    for line in triples(data / "instance_types_en.ttl"):
+        subject, _, obj = line.split(b" ", 2)
+        if subject.startswith(b"<" + DBR.encode()) and obj.startswith(b"<" + DBO.encode()):
+            selected.add(iri(subject))
+    print(f"{len(selected):,} with an abstract or a type", flush=True)
+    helpers = {entity for entity in selected if HELPER_NODE.search(entity)}
+    print(f"{len(helpers):,} helper nodes left out", flush=True)
+    return selected - helpers
+
+
+def coordinates(data, entities):
+    """First latitude and longitude of each entity that has them."""
+    lat, long_ = {}, {}
+    for line in triples(data / "geo_coordinates_mappingbased_en.ttl"):
+        subject, predicate, obj = line.split(b" ", 2)
+        if predicate in (LAT, LONG):
+            entity = iri(subject)
+            if entity in entities:
+                (lat if predicate == LAT else long_).setdefault(entity, float(obj.split(b'"')[1]))
+    return lat, long_
 
 
 def select_neighbours(data, core, hubs):
@@ -225,7 +262,9 @@ def first_literal(values, *predicates):
 def serialize(entity, kinds, types, literals, abstracts, class_count):
     ordered = sorted(types[entity], key=lambda cls: (class_count[cls], cls))
     type_names = [class_words(cls) for cls in ordered]
-    lines = [f"Name: {resource_name(entity)}", f"Type: {', '.join(type_names)}"]
+    lines = [f"Name: {resource_name(entity)}"]
+    if type_names:                               # every US and European entity has a type
+        lines.append(f"Type: {', '.join(type_names)}")
 
     known = {name.lower() for name in type_names}
     kind = [resource_name(uri) for uri in kinds.get(entity, []) if uri.startswith(DBR)]
@@ -267,6 +306,9 @@ def main():
         core = set(pd.read_parquet(args.neighbours_of)["entity"])
         entities = select_neighbours(args.data, core, region["hubs"])
         print(f"Selected {len(entities)} neighbours of {len(core)} core entities", flush=True)
+    elif args.region == "world":
+        entities = select_world(args.data)
+        print(f"Selected {len(entities):,} entities", flush=True)
     else:
         entities = select_entities(args.data, region)
         print(f"Selected {len(entities)} entities", flush=True)
@@ -282,6 +324,11 @@ def main():
         })
     frame = pd.DataFrame(rows)
     frame.insert(0, "row", range(len(frame)))
+    if args.region == "world":
+        lat, long_ = coordinates(args.data, entities)
+        frame["latitude"] = frame.entity.map(lat).astype("float64")
+        frame["longitude"] = frame.entity.map(long_).astype("float64")
+        print(f"{frame.latitude.notna().sum():,} entities have coordinates", flush=True)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     frame.to_parquet(args.out, index=False)
 
