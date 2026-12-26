@@ -62,19 +62,19 @@ This is not a pipeline with two Qwen models. The graph transformer receives cont
 
 The proposed starting configuration is:
 
-| Component | Configuration |
-| --- | --- |
-| Number of graph blocks | 2 |
-| Entity input, hidden and output dimensions | 1,024 |
-| Attention heads | 8, each with 128 dimensions |
-| Attention neighborhood | Existing incoming graph edges in the supplied subgraph |
-| Relation representation | Learned 1,024-dimensional embeddings |
-| Edge direction | Separate relation IDs for original and inverse edges |
-| Feed-forward network per block | 1,024 → 2,048 → 1,024 with GELU |
-| Normalization | LayerNorm before attention and feed-forward operations |
-| Regularization | Dropout, initially 0.1 |
-| Residual connections | Around both attention and feed-forward operations |
-| Candidate implementation | PyTorch and PyTorch Geometric `TransformerConv` |
+| Component                                  | Configuration                                          |
+| ------------------------------------------ | ------------------------------------------------------ |
+| Number of graph blocks                     | 2                                                      |
+| Entity input, hidden and output dimensions | 1,024                                                  |
+| Attention heads                            | 8, each with 128 dimensions                            |
+| Attention neighborhood                     | Existing incoming graph edges in the supplied subgraph |
+| Relation representation                    | Learned 1,024-dimensional embeddings                   |
+| Edge direction                             | Separate relation IDs for original and inverse edges   |
+| Feed-forward network per block             | 1,024 → 2,048 → 1,024 with GELU                        |
+| Normalization                              | LayerNorm before attention and feed-forward operations |
+| Regularization                             | Dropout, initially 0.1                                 |
+| Residual connections                       | Around both attention and feed-forward operations      |
+| Candidate implementation                   | PyTorch and PyTorch Geometric `TransformerConv`        |
 
 Relation embeddings influence attention keys and message values. In the proposed `TransformerConv` implementation, the same projected edge feature contributes to both. Each block computes:
 

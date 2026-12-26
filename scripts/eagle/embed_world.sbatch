@@ -18,5 +18,5 @@ export HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false
 echo "$(date +%T) task $SLURM_ARRAY_TASK_ID on $(hostname)"
 nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
 .venv/bin/python code/src/embed_entities_gpu.py --run-dir embeddings/qwen3-0.6b_world \
-    --model models/Qwen3-Embedding-0.6B --reference code/reference_usa_256.npz
+    --model models/qwen/Qwen3-Embedding-0.6B --reference code/reference_usa_256.npz
 echo "$(date +%T) done"

@@ -8,9 +8,9 @@ docs/proposed_entity_embedding_model.md:
     out_i    = sum_j alpha_ij (W_v x_j + W_e r_ij)
 
 TransformerConv materializes several (edges x 1024) tensors per layer, about 1 GB each
-on this graph. Here the edge-wise products are computed in chunks by custom autograd
-functions, and relation terms are computed per relation type rather than per edge,
-so the memory per layer stays close to the node tensors.
+on this graph. Here the edge-wise products, including the relation terms, are computed
+in chunks by custom autograd functions, so the memory per layer stays close to the
+node tensors plus one (edges x heads) tensor.
 """
 
 import math
@@ -53,9 +53,9 @@ class Aggregate(torch.autograd.Function):
     """out[n] = sum over edges e with dst[e] = n of w[e, h] * v[src[e], h, :]."""
 
     @staticmethod
-    def forward(ctx, w, v, src, dst):
+    def forward(ctx, w, v, src, dst, num_nodes):
         ctx.save_for_backward(w, v, src, dst)
-        out = torch.zeros_like(v)
+        out = v.new_zeros(num_nodes, *v.shape[1:])
         for start in range(0, len(src), CHUNK):
             end = start + CHUNK
             out.index_add_(0, dst[start:end], w[start:end, :, None] * v[src[start:end]])
@@ -65,13 +65,14 @@ class Aggregate(torch.autograd.Function):
     def backward(ctx, grad):
         w, v, src, dst = ctx.saved_tensors
         grad_w = EdgeDot.apply(grad, v, dst, src) if ctx.needs_input_grad[0] else None
+        # grad_v keeps the shape of v, e.g. the relation table rather than the nodes.
         grad_v = None
         if ctx.needs_input_grad[1]:
             grad_v = torch.zeros_like(v)
             for start in range(0, len(src), CHUNK):
                 end = start + CHUNK
                 grad_v.index_add_(0, src[start:end], w[start:end, :, None] * grad[dst[start:end]])
-        return grad_w, grad_v, None, None
+        return grad_w, grad_v, None, None, None
 
 
 def scatter_softmax(logits, index, num_nodes):
@@ -100,15 +101,12 @@ class RelationAttention(nn.Module):
         k = self.key(x).view(n, h, d)
         v = self.value(x).view(n, h, d)
         r = self.edge(relations).view(-1, h, d)
-        query_relation = torch.einsum("nhd,rhd->nhr", q, r)
-        logits = EdgeDot.apply(q, k, dst, src) + query_relation[dst, :, edge_type]
+        # Relation terms are computed per edge in chunks: a (nodes x relations x heads)
+        # table would need 19 GB for a 1M-node subgraph with 658 relation directions.
+        logits = EdgeDot.apply(q, k, dst, src) + EdgeDot.apply(q, r, dst, edge_type)
         alpha = scatter_softmax(logits / math.sqrt(d), dst, n)
         alpha = nn.functional.dropout(alpha, self.dropout, self.training)
-        out = Aggregate.apply(alpha, v, src, dst)
-        count = len(relations)
-        per_relation = torch.zeros(n * count, h, dtype=x.dtype, device=x.device)
-        per_relation = per_relation.index_add(0, dst * count + edge_type, alpha)
-        out = out + torch.einsum("nrh,rhd->nhd", per_relation.view(n, count, h), r)
+        out = Aggregate.apply(alpha, v, src, dst, n) + Aggregate.apply(alpha, r, edge_type, dst, n)
         return out.reshape(n, h * d)
 
 
