@@ -1,4 +1,4 @@
-"""Build Qwen input texts for US DBpedia entities with coordinates.
+"""Build Qwen input texts for DBpedia entities: US or European places with coordinates, or the whole world.
 
 Run from the repository root:
     python src/build_entity_texts.py
@@ -7,6 +7,13 @@ Run from the repository root:
 
 The second form selects graph neighbours outside the core set instead: entities linked
 by a place relation to at least two distinct core entities, excluding hub nodes.
+
+Add --region europe to both forms for Europe: entities linked to a European country whose
+coordinates lie in Europe. Russia counts only west of 60 degrees east.
+
+Use --region world for every entity with a short abstract or a DBpedia ontology type, with
+or without coordinates. Helper nodes such as Person__1 are left out. The output then also
+has latitude and longitude columns, empty where DBpedia has no coordinates.
 
 Field definitions are documented in docs/entity_text_fields.md.
 """
@@ -24,7 +31,7 @@ DBR = "http://dbpedia.org/resource/"
 DBO = "http://dbpedia.org/ontology/"
 LAT = b"<http://www.w3.org/2003/01/geo/wgs84_pos#lat>"
 LONG = b"<http://www.w3.org/2003/01/geo/wgs84_pos#long>"
-COUNTRY_US = b"<http://dbpedia.org/ontology/country> <http://dbpedia.org/resource/United_States> "
+COUNTRY = b"<http://dbpedia.org/ontology/country>"
 DBO_TYPE = b"<http://dbpedia.org/ontology/type>"
 LITERAL = re.compile(rb'^<([^>]+)> <([^>]+)> "((?:[^"\\]|\\.)*)"(?:\^\^<([^>]+)>|@(\S+))? \.')
 LITERAL_PREDICATES = {
@@ -56,6 +63,29 @@ HUBS = {
     )
 }
 MIN_CORE_LINKS = 2
+EUROPEAN_COUNTRIES = {
+    DBR + name for name in (
+        "Albania", "Andorra", "Austria", "Belarus", "Belgium", "Bosnia_and_Herzegovina", "Bulgaria", "Croatia",
+        "Czech_Republic", "Denmark", "England", "Estonia", "Faroe_Islands", "Finland", "France", "Germany",
+        "Gibraltar", "Greece", "Guernsey", "Hungary", "Iceland", "Ireland", "Isle_of_Man", "Italy", "Jersey",
+        "Kosovo", "Latvia", "Liechtenstein", "Lithuania", "Luxembourg", "Macedonia", "Malta", "Moldova", "Monaco",
+        "Montenegro", "Netherlands", "Northern_Ireland", "Norway", "Poland", "Portugal", "Republic_of_Ireland",
+        "Republic_of_Macedonia", "Romania", "Russia", "San_Marino", "Scotland", "Serbia", "Slovakia", "Slovenia",
+        "Spain", "Sweden", "Switzerland", "Transnistria", "Ukraine", "United_Kingdom", "Vatican_City", "Wales",
+        "Åland_Islands",
+    )
+}
+# Each region: its countries, the (south, north, west, east) box its coordinates must lie in,
+# and the nodes too general to be useful graph neighbours.
+REGIONS = {
+    "usa": {"countries": {DBR + "United_States"}, "box": None, "hubs": HUBS},
+    "world": {"countries": None, "box": None, "hubs": set()},
+    "europe": {
+        "countries": EUROPEAN_COUNTRIES,
+        "box": (34, 82, -32, 60),
+        "hubs": HUBS | EUROPEAN_COUNTRIES | {DBR + name for name in ("Europe", "European_Union", "Soviet_Union", "Yugoslavia")},
+    },
+}
 
 
 def triples(path):
@@ -101,21 +131,61 @@ def first_sentences(text, count=2):
     return " ".join(sentences)
 
 
-def select_entities(data):
-    lat, long_, us = set(), set(), set()
+def select_entities(data, region):
+    lat, long_, linked = {}, {}, set()
     for line in triples(data / "geo_coordinates_mappingbased_en.ttl"):
-        subject, predicate, _ = line.split(b" ", 2)
+        subject, predicate, obj = line.split(b" ", 2)
         if predicate == LAT:
-            lat.add(subject)
+            lat.setdefault(subject, float(obj.split(b'"')[1]))
         elif predicate == LONG:
-            long_.add(subject)
+            long_.setdefault(subject, float(obj.split(b'"')[1]))
     for line in triples(data / "mappingbased_objects_en.ttl"):
-        if COUNTRY_US in line:
-            us.add(line.split(b" ", 1)[0])
-    return {iri(subject) for subject in us & lat & long_}
+        if COUNTRY in line:
+            subject, predicate, obj = line.split(b" ", 2)
+            if predicate == COUNTRY and obj.startswith(b"<") and iri(obj) in region["countries"]:
+                linked.add(subject)
+    selected = linked & lat.keys() & long_.keys()
+    if region["box"]:
+        south, north, west, east = region["box"]
+        inside = {s for s in selected if south <= lat[s] <= north and west <= long_[s] <= east}
+        print(f"Dropped {len(selected) - len(inside)} linked entities with coordinates outside the region", flush=True)
+        selected = inside
+    return {iri(subject) for subject in selected}
 
 
-def select_neighbours(data, core):
+HELPER_NODE = re.compile(r"__\d+$")
+
+
+def select_world(data):
+    """Every entity with a short abstract or a DBpedia ontology type, except helper nodes."""
+    selected = set()
+    for line in triples(data / "short_abstracts_en.ttl"):
+        if line.startswith(b"<" + DBR.encode()):
+            selected.add(iri(line))
+    print(f"{len(selected):,} entities with an abstract", flush=True)
+    for line in triples(data / "instance_types_en.ttl"):
+        subject, _, obj = line.split(b" ", 2)
+        if subject.startswith(b"<" + DBR.encode()) and obj.startswith(b"<" + DBO.encode()):
+            selected.add(iri(subject))
+    print(f"{len(selected):,} with an abstract or a type", flush=True)
+    helpers = {entity for entity in selected if HELPER_NODE.search(entity)}
+    print(f"{len(helpers):,} helper nodes left out", flush=True)
+    return selected - helpers
+
+
+def coordinates(data, entities):
+    """First latitude and longitude of each entity that has them."""
+    lat, long_ = {}, {}
+    for line in triples(data / "geo_coordinates_mappingbased_en.ttl"):
+        subject, predicate, obj = line.split(b" ", 2)
+        if predicate in (LAT, LONG):
+            entity = iri(subject)
+            if entity in entities:
+                (lat if predicate == LAT else long_).setdefault(entity, float(obj.split(b'"')[1]))
+    return lat, long_
+
+
+def select_neighbours(data, core, hubs):
     """Entities outside the core linked by a place relation to at least two core entities."""
     links = defaultdict(set)
     for line in triples(data / "mappingbased_objects_en.ttl"):
@@ -132,7 +202,7 @@ def select_neighbours(data, core):
             other, inner = source, target
         else:
             continue
-        if other.startswith(DBR) and other not in HUBS:
+        if other.startswith(DBR) and other not in hubs:
             links[other].add(inner)
     return {entity for entity, inner in links.items() if len(inner) >= MIN_CORE_LINKS}
 
@@ -192,7 +262,9 @@ def first_literal(values, *predicates):
 def serialize(entity, kinds, types, literals, abstracts, class_count):
     ordered = sorted(types[entity], key=lambda cls: (class_count[cls], cls))
     type_names = [class_words(cls) for cls in ordered]
-    lines = [f"Name: {resource_name(entity)}", f"Type: {', '.join(type_names)}"]
+    lines = [f"Name: {resource_name(entity)}"]
+    if type_names:                               # every US and European entity has a type
+        lines.append(f"Type: {', '.join(type_names)}")
 
     known = {name.lower() for name in type_names}
     kind = [resource_name(uri) for uri in kinds.get(entity, []) if uri.startswith(DBR)]
@@ -226,14 +298,19 @@ def main():
     parser.add_argument("--out", type=Path, default=Path("ignore/embeddings/qwen3-0.6b_usa_geo/entities.parquet"))
     parser.add_argument("--neighbours-of", type=Path,
                         help="entities.parquet of the core set; select its outside neighbours instead.")
+    parser.add_argument("--region", choices=REGIONS, default="usa")
     args = parser.parse_args()
+    region = REGIONS[args.region]
 
     if args.neighbours_of:
         core = set(pd.read_parquet(args.neighbours_of)["entity"])
-        entities = select_neighbours(args.data, core)
+        entities = select_neighbours(args.data, core, region["hubs"])
         print(f"Selected {len(entities)} neighbours of {len(core)} core entities", flush=True)
+    elif args.region == "world":
+        entities = select_world(args.data)
+        print(f"Selected {len(entities):,} entities", flush=True)
     else:
-        entities = select_entities(args.data)
+        entities = select_entities(args.data, region)
         print(f"Selected {len(entities)} entities", flush=True)
     kinds, types, class_count, literals, abstracts = collect(args.data, entities)
 
@@ -247,6 +324,11 @@ def main():
         })
     frame = pd.DataFrame(rows)
     frame.insert(0, "row", range(len(frame)))
+    if args.region == "world":
+        lat, long_ = coordinates(args.data, entities)
+        frame["latitude"] = frame.entity.map(lat).astype("float64")
+        frame["longitude"] = frame.entity.map(long_).astype("float64")
+        print(f"{frame.latitude.notna().sum():,} entities have coordinates", flush=True)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     frame.to_parquet(args.out, index=False)
 
