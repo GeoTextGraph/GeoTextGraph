@@ -28,8 +28,9 @@ import pandas as pd
 import torch
 from torch import nn
 
-from build_graph import load_features
-from models import ComplExDecoder, EntityGraphEncoder
+from build_graph import load_features, load_node_coordinates
+from geo_encoding import latlon_to_unit_xyz
+from models import GEO_MODES, ComplExDecoder, EntityGraphEncoder, GeoLocationHead
 
 
 def log(message, path):
@@ -63,11 +64,57 @@ class Filter:
         return self.answers[(int(anchor), int(relation), bool(predict_tail))]
 
 
+def resolve_device_and_amp(device_arg, precision_arg):
+    if device_arg == "auto":
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        device = torch.device(device_arg)
+    if device.type != "cuda":
+        return device, None, "fp32"
+    if precision_arg == "auto":
+        if torch.cuda.is_bf16_supported():
+            return device, torch.bfloat16, "bf16"
+        return device, torch.float16, "fp16"
+    mapping = {"fp32": None, "fp16": torch.float16, "bf16": torch.bfloat16}
+    return device, mapping[precision_arg], precision_arg
+
+
 @torch.no_grad()
-def evaluate(encoder, decoder, features, graph, split, filt, limit=None, batch=512):
+def evaluate(
+    encoder,
+    decoder,
+    features,
+    graph,
+    split,
+    filt,
+    limit=None,
+    batch=512,
+    coords_deg=None,
+    has_geo=None,
+    mask_eval_geo=False,
+    device=None,
+    amp_dtype=None,
+):
     encoder.eval()
     decoder.eval()
-    z = encoder(features, graph["train_edge_index"], graph["train_edge_type"])
+    if device is None:
+        device = features.device
+    eval_has_geo = has_geo
+    if has_geo is not None and mask_eval_geo:
+        eval_has_geo = has_geo.clone()
+        eval_has_geo[graph["valid_nodes"].to(device)] = False
+        eval_has_geo[graph["test_nodes"].to(device)] = False
+    train_edge_index = graph["train_edge_index"].to(device)
+    train_edge_type = graph["train_edge_type"].to(device)
+    with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=amp_dtype is not None):
+        z = encoder(
+            features,
+            train_edge_index,
+            train_edge_type,
+            coords_deg=coords_deg,
+            has_geo=eval_has_geo,
+        )
+    z = z.float()
     new = torch.zeros(graph["num_nodes"], dtype=torch.bool)
     new[graph[f"{split}_nodes"]] = True
     edge_index, edge_type = graph[f"{split}_edge_index"], graph[f"{split}_edge_type"]
@@ -78,7 +125,12 @@ def evaluate(encoder, decoder, features, graph, split, filt, limit=None, batch=5
     ranks = []
     for start in range(0, len(anchor), batch):
         part = slice(start, start + batch)
-        scores = decoder.query(z[anchor[part]], relation[part], predict_tail[part]) @ z.T
+        a_dev = anchor[part].to(device)
+        r_dev = relation[part].to(device)
+        p_dev = predict_tail[part].to(device)
+        with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=amp_dtype is not None):
+            q_vec = decoder.query(z[a_dev], r_dev, p_dev).float()
+            scores = (q_vec @ z.T).cpu()
         true_scores = scores[torch.arange(scores.shape[0]), target[part]].clone()
         for row, (a, r, p) in enumerate(zip(anchor[part], relation[part], predict_tail[part])):
             scores[row, torch.from_numpy(filt.known(a, r, p))] = -math.inf
@@ -92,7 +144,7 @@ def evaluate(encoder, decoder, features, graph, split, filt, limit=None, batch=5
     for name, mask in (("predict_tail", predict_tail), ("predict_head", ~predict_tail)):
         if mask.any():
             metrics[f"mrr_{name}"] = (1 / ranks[mask]).mean().item()
-    return metrics, z
+    return metrics, z.cpu()
 
 
 def main():
@@ -113,9 +165,27 @@ def main():
     parser.add_argument("--eval-every", type=int, default=25)
     parser.add_argument("--eval-queries", type=int, default=4000)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--geo-mode", choices=GEO_MODES, default="none")
+    parser.add_argument("--geo-heads", type=int, default=4)
+    parser.add_argument("--flood-hops", type=int, default=2)
+    parser.add_argument("--flood-degree-penalty", type=float, default=0.0)
+    parser.add_argument("--flood-text-temp", type=float, default=0.0)
+    parser.add_argument("--use-centrality", action="store_true")
+    parser.add_argument("--geo-mask-prob", type=float, default=0.15)
+    parser.add_argument("--aux-geo-loss-weight", type=float, default=0.0)
+    parser.add_argument("--mask-eval-geo", action="store_true")
+    parser.add_argument("--coordinates", type=Path, default=Path("data/dbpedia/geo_coordinates_mappingbased_en.ttl"))
+    parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
+    parser.add_argument("--precision", choices=("auto", "fp32", "fp16", "bf16"), default="auto")
+    parser.add_argument("--chunk-size", type=int, default=32768)
+    parser.add_argument("--no-checkpoint", action="store_true")
+    parser.add_argument("--resume", action="store_true", help="resume training from run/model.pt if present")
     args = parser.parse_args()
 
+    device, amp_dtype, prec_name = resolve_device_and_amp(args.device, args.precision)
     torch.manual_seed(args.seed)
+    if device.type == "cuda":
+        torch.cuda.manual_seed_all(args.seed)
     run = args.runs / args.name
     run.mkdir(parents=True, exist_ok=True)
     log_path = run / "train.log"
@@ -124,59 +194,176 @@ def main():
     graph = torch.load(args.graph / "graph.pt", weights_only=False)
     nodes = pd.read_parquet(args.graph / "nodes.parquet")
     edges = pd.read_parquet(args.graph / "edges.parquet")
-    features = load_features(graph)
+    features = load_features(graph).to(device)
     filt = Filter(edges)
     num_nodes, num_relations = graph["num_nodes"], len(graph["relations"])
-    log(f"{num_nodes:,} nodes, {graph['train_edge_index'].shape[1]:,} train edges, {num_relations} relations", log_path)
-    empty_index, empty_type = torch.empty(2, 0, dtype=torch.long), torch.empty(0, dtype=torch.long)
+    log(
+        f"{num_nodes:,} nodes, {graph['train_edge_index'].shape[1]:,} train edges, {num_relations} relations "
+        f"(device={device}, precision={prec_name})",
+        log_path,
+    )
+    empty_index = torch.empty(2, 0, dtype=torch.long, device=device)
+    empty_type = torch.empty(0, dtype=torch.long, device=device)
 
-    train_head, train_tail = graph["train_edge_index"]
-    train_type = graph["train_edge_type"]
-    train_degree = torch.bincount(torch.cat([train_head, train_tail]), minlength=num_nodes)
+    train_edge_index = graph["train_edge_index"].to(device)
+    train_head, train_tail = train_edge_index
+    train_type = graph["train_edge_type"].to(device)
+    train_degree = torch.bincount(torch.cat([train_head, train_tail]), minlength=num_nodes).cpu()
     candidates = torch.from_numpy(((nodes.split == "train") & (nodes.source == "core")).to_numpy()) & (train_degree > 0)
-    candidates = candidates.nonzero().squeeze(1)
+    candidates = candidates.nonzero().squeeze(1).to(device)
     log(f"{len(candidates):,} training entities can be hidden, {int(len(candidates) * args.hide):,} per step", log_path)
 
-    encoder = EntityGraphEncoder(num_relations, layers=args.layers, heads=args.heads, dropout=args.dropout)
-    decoder = ComplExDecoder(num_relations)
+    coords_deg = graph.get("coords_deg")
+    has_geo = graph.get("has_geo")
+    if args.geo_mode != "none" and (coords_deg is None or has_geo is None):
+        if args.coordinates.exists():
+            coords_deg, has_geo = load_node_coordinates(args.coordinates, nodes.entity.tolist())
+            log(f"loaded coordinates for {int(has_geo.sum()):,}/{num_nodes:,} nodes from {args.coordinates}", log_path)
+        else:
+            raise FileNotFoundError(
+                f"geo_mode={args.geo_mode!r} requires coords_deg/has_geo in graph.pt or {args.coordinates}"
+            )
+    if coords_deg is not None:
+        coords_deg = coords_deg.to(device)
+    if has_geo is not None:
+        has_geo = has_geo.to(device)
+
+    encoder = EntityGraphEncoder(
+        num_relations,
+        layers=args.layers,
+        heads=args.heads,
+        dropout=args.dropout,
+        use_checkpoint=not args.no_checkpoint,
+        geo_mode=args.geo_mode,
+        geo_heads=args.geo_heads,
+        flood_hops=args.flood_hops,
+        flood_degree_penalty=args.flood_degree_penalty,
+        flood_text_temp=args.flood_text_temp,
+        use_centrality=args.use_centrality,
+        chunk_size=args.chunk_size,
+    ).to(device)
+    decoder = ComplExDecoder(num_relations).to(device)
+    geo_head = (
+        GeoLocationHead(features.shape[1]).to(device)
+        if (args.geo_mode != "none" and args.aux_geo_loss_weight > 0)
+        else None
+    )
     parameters = list(encoder.parameters()) + list(decoder.parameters())
-    log(f"{sum(p.numel() for p in parameters):,} trainable parameters, graph={'off' if args.no_graph else 'on'}", log_path)
+    if geo_head is not None:
+        parameters = parameters + list(geo_head.parameters())
+    log(
+        f"{sum(p.numel() for p in parameters):,} trainable parameters, "
+        f"graph={'off' if args.no_graph else 'on'}, geo_mode={args.geo_mode}",
+        log_path,
+    )
     optimizer = torch.optim.AdamW(parameters, lr=args.lr, weight_decay=args.weight_decay)
     schedule = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: min(1, (step + 1) / args.warmup)
                                                  * 0.5 * (1 + math.cos(math.pi * min(step, args.steps) / args.steps)))
+    scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and amp_dtype == torch.float16))
 
     best, history, started = -1.0, [], time.time()
-    for step in range(1, args.steps + 1):
-        hidden = torch.zeros(num_nodes, dtype=torch.bool)
-        hidden[candidates[torch.randperm(len(candidates))[:int(len(candidates) * args.hide)]]] = True
+    start_step = 1
+    if args.resume and (run / "model.pt").exists():
+        ckpt_state = torch.load(run / "model.pt", map_location=device, weights_only=False)
+        encoder.load_state_dict(ckpt_state["encoder"])
+        decoder.load_state_dict(ckpt_state["decoder"])
+        if geo_head is not None and "geo_head" in ckpt_state:
+            geo_head.load_state_dict(ckpt_state["geo_head"])
+        if "optimizer" in ckpt_state:
+            optimizer.load_state_dict(ckpt_state["optimizer"])
+        resumed_step = int(ckpt_state["step"])
+        for _ in range(resumed_step):
+            schedule.step()
+        start_step = resumed_step + 1
+        init_metrics, _ = evaluate(
+            encoder,
+            decoder,
+            features,
+            graph,
+            "valid",
+            filt,
+            limit=args.eval_queries,
+            coords_deg=coords_deg,
+            has_geo=has_geo,
+            mask_eval_geo=args.mask_eval_geo,
+            device=device,
+            amp_dtype=amp_dtype,
+        )
+        best = init_metrics["mrr"]
+        log(f"resumed from step {resumed_step} (valid sample mrr {best:.4f})", log_path)
+        started = time.time()
+
+    for step in range(start_step, args.steps + 1):
+        hidden = torch.zeros(num_nodes, dtype=torch.bool, device=device)
+        hidden[candidates[torch.randperm(len(candidates), device=device)[:int(len(candidates) * args.hide)]]] = True
         visible = ~hidden[train_head] & ~hidden[train_tail]
         anchor, relation, target, predict_tail = make_queries(train_head, train_type, train_tail, hidden)
-        negatives = torch.randint(num_nodes, (args.negatives,))
-        if args.no_graph:
-            # Without message passing each node is encoded independently: encode only the nodes in use.
-            needed = torch.unique(torch.cat([anchor, target, negatives]))
-            z = torch.zeros(num_nodes, features.shape[1]).index_copy(
-                0, needed, encoder(features[needed], empty_index, empty_type))
-        else:
-            z = encoder(features, graph["train_edge_index"][:, visible], train_type[visible])
-        query = decoder.query(z[anchor], relation, predict_tail)
-        positive = (query * z[target]).sum(-1, keepdim=True)
-        scores = torch.cat([positive, query @ z[negatives].T], dim=1)
-        loss = nn.functional.cross_entropy(scores, torch.zeros(len(scores), dtype=torch.long))
+        negatives = torch.randint(num_nodes, (args.negatives,), device=device)
         optimizer.zero_grad()
-        loss.backward()
+        with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=amp_dtype is not None):
+            if args.no_graph:
+                # Without message passing each node is encoded independently: encode only the nodes in use.
+                needed = torch.unique(torch.cat([anchor, target, negatives]))
+                needed_coords = coords_deg[needed] if coords_deg is not None else None
+                needed_has_geo = has_geo[needed] if has_geo is not None else None
+                encoded = encoder(
+                    features[needed], empty_index, empty_type, coords_deg=needed_coords, has_geo=needed_has_geo
+                )
+                z = torch.zeros(num_nodes, features.shape[1], device=device, dtype=encoded.dtype).index_copy(
+                    0, needed, encoded
+                )
+                geo_dropped = None
+            else:
+                step_has_geo = None
+                geo_dropped = None
+                if has_geo is not None and args.geo_mode != "none":
+                    geo_dropped = has_geo & (~hidden) & (torch.rand(num_nodes, device=device) < args.geo_mask_prob)
+                    step_has_geo = has_geo & (~hidden) & (~geo_dropped)
+                z = encoder(
+                    features,
+                    train_edge_index[:, visible],
+                    train_type[visible],
+                    coords_deg=coords_deg,
+                    has_geo=step_has_geo,
+                )
+            query = decoder.query(z[anchor], relation, predict_tail)
+            positive = (query * z[target]).sum(-1, keepdim=True)
+            scores = torch.cat([positive, query @ z[negatives].T], dim=1).float()
+            loss = nn.functional.cross_entropy(scores, torch.zeros(len(scores), dtype=torch.long, device=device))
+            if geo_head is not None and geo_dropped is not None and geo_dropped.any():
+                pred_xyz = geo_head(z[geo_dropped]).float()
+                target_xyz = latlon_to_unit_xyz(coords_deg[geo_dropped]).float()
+                aux_loss = (1.0 - (pred_xyz * target_xyz).sum(-1)).mean()
+                loss = loss + args.aux_geo_loss_weight * aux_loss
+        scaler.scale(loss).backward()
+        scaler.unscale_(optimizer)
         torch.nn.utils.clip_grad_norm_(parameters, 1.0)
-        optimizer.step()
+        scaler.step(optimizer)
+        scaler.update()
         schedule.step()
         elapsed = time.time() - started
+        done_steps = step - start_step + 1
         log(f"step {step}/{args.steps} loss {loss.item():.4f} queries {len(anchor):,} "
-            f"{elapsed / step:.1f} s/step, ETA {elapsed / step * (args.steps - step) / 60:.0f} min", log_path)
+            f"{elapsed / done_steps:.1f} s/step, ETA {elapsed / done_steps * (args.steps - step) / 60:.0f} min", log_path)
 
         if step % args.eval_every == 0 or step == args.steps:
             if args.no_graph:
                 saved = graph["train_edge_index"], graph["train_edge_type"]
                 graph["train_edge_index"], graph["train_edge_type"] = empty_index, empty_type
-            metrics, _ = evaluate(encoder, decoder, features, graph, "valid", filt, limit=args.eval_queries)
+            metrics, _ = evaluate(
+                encoder,
+                decoder,
+                features,
+                graph,
+                "valid",
+                filt,
+                limit=args.eval_queries,
+                coords_deg=coords_deg,
+                has_geo=has_geo,
+                mask_eval_geo=args.mask_eval_geo,
+                device=device,
+                amp_dtype=amp_dtype,
+            )
             if args.no_graph:
                 graph["train_edge_index"], graph["train_edge_type"] = saved
             history.append({"step": step, "loss": loss.item(), **metrics})
@@ -184,17 +371,44 @@ def main():
                 f"hits@10 {metrics['hits@10']:.4f}", log_path)
             if metrics["mrr"] > best:
                 best = metrics["mrr"]
-                torch.save({"encoder": encoder.state_dict(), "decoder": decoder.state_dict(), "step": step},
-                           run / "model.pt")
+                ckpt = {"encoder": encoder.state_dict(), "decoder": decoder.state_dict(), "step": step}
+                if geo_head is not None:
+                    ckpt["geo_head"] = geo_head.state_dict()
+                torch.save(ckpt, run / "model.pt")
 
-    state = torch.load(run / "model.pt", weights_only=False)
+    state = torch.load(run / "model.pt", map_location=device, weights_only=False)
     encoder.load_state_dict(state["encoder"])
     decoder.load_state_dict(state["decoder"])
+    if geo_head is not None and "geo_head" in state:
+        geo_head.load_state_dict(state["geo_head"])
     if args.no_graph:
-        graph["train_edge_index"], graph["train_edge_type"] = empty_index, empty_type
-    results = {"best_step": state["step"], "seconds_training": round(time.time() - started)}
+        graph["train_edge_index"], graph["train_edge_type"] = empty_index.cpu(), empty_type.cpu()
+    results = {
+        "best_step": state["step"],
+        "seconds_training": round(time.time() - started),
+        "device": str(device),
+        "precision": prec_name,
+        "geo_mode": args.geo_mode,
+        "geo_heads": args.geo_heads if args.geo_mode in ("explicit", "hybrid") else 0,
+        "flood_hops": args.flood_hops,
+        "flood_degree_penalty": args.flood_degree_penalty,
+        "flood_text_temp": args.flood_text_temp,
+        "use_centrality": args.use_centrality,
+    }
     for split in ("valid", "test"):
-        results[split], z = evaluate(encoder, decoder, features, graph, split, filt)
+        results[split], z = evaluate(
+            encoder,
+            decoder,
+            features,
+            graph,
+            split,
+            filt,
+            coords_deg=coords_deg,
+            has_geo=has_geo,
+            mask_eval_geo=args.mask_eval_geo,
+            device=device,
+            amp_dtype=amp_dtype,
+        )
         log(f"{split} (full) " + json.dumps({k: round(v, 4) for k, v in results[split].items()}), log_path)
     np.save(run / "entity_embeddings.npy", z.numpy())
     results["history"] = history

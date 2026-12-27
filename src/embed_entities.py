@@ -11,9 +11,13 @@ Outputs in the run directory:
 """
 import argparse
 import json
+import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+os.environ.setdefault("USE_TF", "0")
+os.environ.setdefault("TRANSFORMERS_NO_TF", "1")
 
 import numpy as np
 import pandas as pd
@@ -24,8 +28,26 @@ from sentence_transformers.models import Normalize
 MODEL = "Qwen/Qwen3-Embedding-0.6B"
 
 
-def load_model(max_length):
-    model = SentenceTransformer(MODEL, device="cpu", model_kwargs={"dtype": torch.float32})
+def resolve_device_and_dtype(device_arg, precision_arg):
+    if device_arg == "auto":
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    else:
+        device = device_arg
+    if device == "cpu":
+        return "cpu", torch.float32, "fp32"
+    if precision_arg == "auto":
+        if torch.cuda.is_bf16_supported():
+            return "cuda", torch.bfloat16, "bf16"
+        return "cuda", torch.float16, "fp16"
+    mapping = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}
+    return "cuda", mapping[precision_arg], precision_arg
+
+
+def load_model(max_length, device, dtype):
+    try:
+        model = SentenceTransformer(MODEL, device=device, model_kwargs={"torch_dtype": dtype})
+    except TypeError:
+        model = SentenceTransformer(MODEL, device=device, model_kwargs={"dtype": dtype})
     model.max_seq_length = max_length
     # Keep raw vectors; normalization is applied later if an experiment needs it.
     for index in reversed(range(len(model))):
@@ -41,8 +63,11 @@ def main():
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--chunk-size", type=int, default=2048)
     parser.add_argument("--limit", type=int, help="Embed only the first N rows (smoke test).")
+    parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
+    parser.add_argument("--precision", choices=("auto", "fp32", "fp16", "bf16"), default="auto")
     args = parser.parse_args()
 
+    device, dtype, prec_name = resolve_device_and_dtype(args.device, args.precision)
     frame = pd.read_parquet(args.run_dir / "entities.parquet")
     if args.limit:
         frame = frame.iloc[:args.limit]
@@ -51,8 +76,8 @@ def main():
     parts_dir.mkdir(parents=True, exist_ok=True)
 
     started = time.perf_counter()
-    model = load_model(args.max_length)
-    print(f"Loaded {MODEL} in {time.perf_counter() - started:.0f}s; modules: "
+    model = load_model(args.max_length, device, dtype)
+    print(f"Loaded {MODEL} on {device} ({prec_name}) in {time.perf_counter() - started:.0f}s; modules: "
           f"{[type(m).__name__ for m in model]}", flush=True)
     token_counts = [len(ids) for ids in model.tokenizer(texts, add_special_tokens=True)["input_ids"]]
     truncated = sum(count > args.max_length for count in token_counts)
@@ -91,7 +116,8 @@ def main():
 
     meta = {
         "model": MODEL,
-        "precision": "float32 on CPU",
+        "device": device,
+        "precision": f"{prec_name} on {device}",
         "pooling": "last token",
         "normalized": False,
         "instruction_prefix": None,

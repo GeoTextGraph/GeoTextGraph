@@ -1,10 +1,10 @@
-"""Relation-aware graph transformer encoder and ComplEx decoder.
+"""Relation-aware graph transformer encoder, geo-biased Graphormer extensions, and ComplEx decoder.
 
 The attention layer computes the same function as PyG TransformerConv with
 edge_dim, concat=True and root_weight=False, as proposed in
 docs/proposed_entity_embedding_model.md:
 
-    alpha_ij = softmax_j((W_q x_i) . (W_k x_j + W_e r_ij) / sqrt(d_head))
+    alpha_ij = softmax_j((W_q x_i) . (W_k x_j + W_e r_ij) / sqrt(d_head) + geo_bias_ij)
     out_i    = sum_j alpha_ij (W_v x_j + W_e r_ij)
 
 TransformerConv materializes several (edges x 1024) tensors per layer, about 1 GB each
@@ -19,137 +19,341 @@ import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
+from geo_encoding import (
+    Sphere2VecEncoder,
+    compute_edge_spatial_features,
+    compute_uncertainty_aware_flooding,
+)
+
 CHUNK = 32768
+GEO_MODES = ("none", "explicit", "implicit", "hybrid")
 
 
 class EdgeDot(torch.autograd.Function):
     """out[e, h] = sum_d a[ia[e], h, d] * b[ib[e], h, d], computed in edge chunks."""
 
     @staticmethod
-    def forward(ctx, a, b, ia, ib):
+    def forward(ctx, a, b, ia, ib, chunk_size=CHUNK):
         ctx.save_for_backward(a, b, ia, ib)
+        ctx.chunk_size = chunk_size
         out = a.new_empty(len(ia), a.shape[1])
-        for start in range(0, len(ia), CHUNK):
-            end = start + CHUNK
+        for start in range(0, len(ia), chunk_size):
+            end = start + chunk_size
             out[start:end] = (a[ia[start:end]] * b[ib[start:end]]).sum(-1)
         return out
 
     @staticmethod
     def backward(ctx, grad):
         a, b, ia, ib = ctx.saved_tensors
+        chunk_size = ctx.chunk_size
         grad_a = torch.zeros_like(a) if ctx.needs_input_grad[0] else None
         grad_b = torch.zeros_like(b) if ctx.needs_input_grad[1] else None
-        for start in range(0, len(ia), CHUNK):
-            end = start + CHUNK
+        for start in range(0, len(ia), chunk_size):
+            end = start + chunk_size
             g = grad[start:end, :, None]
             if grad_a is not None:
-                grad_a.index_add_(0, ia[start:end], g * b[ib[start:end]])
+                grad_a.index_add_(0, ia[start:end], (g * b[ib[start:end]]).to(grad_a.dtype))
             if grad_b is not None:
-                grad_b.index_add_(0, ib[start:end], g * a[ia[start:end]])
-        return grad_a, grad_b, None, None
+                grad_b.index_add_(0, ib[start:end], (g * a[ia[start:end]]).to(grad_b.dtype))
+        return grad_a, grad_b, None, None, None
 
 
 class Aggregate(torch.autograd.Function):
     """out[n] = sum over edges e with dst[e] = n of w[e, h] * v[src[e], h, :]."""
 
     @staticmethod
-    def forward(ctx, w, v, src, dst):
+    def forward(ctx, w, v, src, dst, chunk_size=CHUNK):
         ctx.save_for_backward(w, v, src, dst)
+        ctx.chunk_size = chunk_size
         out = torch.zeros_like(v)
-        for start in range(0, len(src), CHUNK):
-            end = start + CHUNK
-            out.index_add_(0, dst[start:end], w[start:end, :, None] * v[src[start:end]])
+        for start in range(0, len(src), chunk_size):
+            end = start + chunk_size
+            out.index_add_(0, dst[start:end], (w[start:end, :, None] * v[src[start:end]]).to(out.dtype))
         return out
 
     @staticmethod
     def backward(ctx, grad):
         w, v, src, dst = ctx.saved_tensors
-        grad_w = EdgeDot.apply(grad, v, dst, src) if ctx.needs_input_grad[0] else None
+        chunk_size = ctx.chunk_size
+        grad_w = EdgeDot.apply(grad, v, dst, src, chunk_size) if ctx.needs_input_grad[0] else None
         grad_v = None
         if ctx.needs_input_grad[1]:
             grad_v = torch.zeros_like(v)
-            for start in range(0, len(src), CHUNK):
-                end = start + CHUNK
-                grad_v.index_add_(0, src[start:end], w[start:end, :, None] * grad[dst[start:end]])
-        return grad_w, grad_v, None, None
+            for start in range(0, len(src), chunk_size):
+                end = start + chunk_size
+                grad_v.index_add_(0, src[start:end], (w[start:end, :, None] * grad[dst[start:end]]).to(grad_v.dtype))
+        return grad_w, grad_v, None, None, None
 
 
 def scatter_softmax(logits, index, num_nodes):
     heads = logits.shape[1]
+    logits_f32 = logits.float()
     expanded = index[:, None].expand(-1, heads)
-    maximum = torch.full((num_nodes, heads), -math.inf, dtype=logits.dtype)
-    maximum = maximum.scatter_reduce(0, expanded, logits.detach(), "amax", include_self=True)
-    exp = torch.exp(logits - maximum[index])
-    total = torch.zeros(num_nodes, heads, dtype=logits.dtype).index_add(0, index, exp)
-    return exp / total[index]
+    maximum = torch.full((num_nodes, heads), -math.inf, dtype=torch.float32, device=logits.device)
+    maximum = maximum.scatter_reduce(0, expanded, logits_f32.detach(), "amax", include_self=True)
+    exp = torch.exp(logits_f32 - maximum[index])
+    total = torch.zeros(num_nodes, heads, dtype=torch.float32, device=logits.device).index_add(0, index, exp)
+    return (exp / total[index]).to(logits.dtype)
 
 
 class RelationAttention(nn.Module):
-    def __init__(self, dim, heads, dropout):
+    def __init__(self, dim, heads, dropout, num_relations=None, geo_heads=0, chunk_size=CHUNK):
         super().__init__()
+        if geo_heads < 0 or geo_heads > heads:
+            raise ValueError(f"geo_heads ({geo_heads}) must be between 0 and heads ({heads})")
         self.heads, self.head_dim = heads, dim // heads
+        self.geo_heads = geo_heads
+        self.chunk_size = chunk_size
         self.query = nn.Linear(dim, dim)
         self.key = nn.Linear(dim, dim)
         self.value = nn.Linear(dim, dim)
         self.edge = nn.Linear(dim, dim, bias=False)
         self.dropout = dropout
+        if geo_heads > 0:
+            if num_relations is None:
+                raise ValueError("num_relations is required when geo_heads > 0")
+            self.rel_spatial_scale = nn.Parameter(torch.zeros(2 * num_relations, geo_heads))
+            self.rel_spatial_bias = nn.Parameter(torch.zeros(2 * num_relations, geo_heads))
+            self.hop_decay = nn.Parameter(torch.tensor(-1.0))
+            self.disp_decay = nn.Parameter(torch.tensor(-1.0))
 
-    def forward(self, x, src, dst, edge_type, relations):
+    def compute_geo_bias(self, edge_type, edge_log_dist, edge_geo_valid, edge_hop_sum, edge_disp_sum):
+        g = self.geo_heads
+        valid = edge_geo_valid[:, None].to(edge_log_dist.dtype)
+        decay = (
+            nn.functional.softplus(self.hop_decay) * edge_hop_sum[:, None]
+            + nn.functional.softplus(self.disp_decay) * edge_disp_sum[:, None]
+        )
+        conf = torch.exp(-decay) * valid
+        scale = nn.functional.softplus(self.rel_spatial_scale[edge_type])
+        offset = self.rel_spatial_bias[edge_type]
+        return conf * (-scale * edge_log_dist[:, None] + offset)
+
+    def forward(
+        self,
+        x,
+        src,
+        dst,
+        edge_type,
+        relations,
+        edge_log_dist=None,
+        edge_geo_valid=None,
+        edge_hop_sum=None,
+        edge_disp_sum=None,
+    ):
         n, h, d = x.shape[0], self.heads, self.head_dim
         q = self.query(x).view(n, h, d)
         k = self.key(x).view(n, h, d)
         v = self.value(x).view(n, h, d)
-        r = self.edge(relations).view(-1, h, d)
+        r = self.edge(relations.to(q.dtype)).view(-1, h, d)
         query_relation = torch.einsum("nhd,rhd->nhr", q, r)
-        logits = EdgeDot.apply(q, k, dst, src) + query_relation[dst, :, edge_type]
-        alpha = scatter_softmax(logits / math.sqrt(d), dst, n)
+        logits = (EdgeDot.apply(q, k, dst, src, self.chunk_size) + query_relation[dst, :, edge_type]) / math.sqrt(d)
+        if self.geo_heads > 0 and edge_log_dist is not None:
+            geo_bias = self.compute_geo_bias(edge_type, edge_log_dist, edge_geo_valid, edge_hop_sum, edge_disp_sum)
+            g = self.geo_heads
+            if g == h:
+                logits = logits + geo_bias.to(logits.dtype)
+            else:
+                logits = torch.cat([logits[:, :g] + geo_bias.to(logits.dtype), logits[:, g:]], dim=1)
+        alpha = scatter_softmax(logits, dst, n)
         alpha = nn.functional.dropout(alpha, self.dropout, self.training)
-        out = Aggregate.apply(alpha, v, src, dst)
+        out = Aggregate.apply(alpha, v, src, dst, self.chunk_size)
         count = len(relations)
-        per_relation = torch.zeros(n * count, h, dtype=x.dtype).index_add(0, dst * count + edge_type, alpha)
-        out = out + torch.einsum("nrh,rhd->nhd", per_relation.view(n, count, h), r)
+        per_relation = torch.zeros(n * count, h, dtype=alpha.dtype, device=x.device).index_add(
+            0, dst * count + edge_type, alpha
+        )
+        out = out + torch.einsum("nrh,rhd->nhd", per_relation.view(n, count, h), r).to(out.dtype)
         return out.reshape(n, h * d)
 
 
 class GraphTransformerBlock(nn.Module):
-    def __init__(self, dim, heads, dropout):
+    def __init__(self, dim, heads, dropout, num_relations=None, geo_heads=0, chunk_size=CHUNK):
         super().__init__()
         self.norm1 = nn.LayerNorm(dim)
         self.norm2 = nn.LayerNorm(dim)
-        self.attention = RelationAttention(dim, heads, dropout)
+        self.attention = RelationAttention(
+            dim, heads, dropout, num_relations=num_relations, geo_heads=geo_heads, chunk_size=chunk_size
+        )
         self.ffn = nn.Sequential(nn.Linear(dim, 2 * dim), nn.GELU(), nn.Dropout(dropout), nn.Linear(2 * dim, dim))
         self.dropout = nn.Dropout(dropout)
 
-    def forward(self, x, src, dst, edge_type, relations):
+    def forward(
+        self,
+        x,
+        src,
+        dst,
+        edge_type,
+        relations,
+        edge_log_dist=None,
+        edge_geo_valid=None,
+        edge_hop_sum=None,
+        edge_disp_sum=None,
+    ):
         if len(src):
-            x = x + self.dropout(self.attention(self.norm1(x), src, dst, edge_type, relations))
+            attn_out = self.attention(
+                self.norm1(x),
+                src,
+                dst,
+                edge_type,
+                relations,
+                edge_log_dist=edge_log_dist,
+                edge_geo_valid=edge_geo_valid,
+                edge_hop_sum=edge_hop_sum,
+                edge_disp_sum=edge_disp_sum,
+            )
+            x = x + self.dropout(attn_out)
         return x + self.dropout(self.ffn(self.norm2(x)))
 
 
 class EntityGraphEncoder(nn.Module):
     """Frozen Qwen vectors -> graph-aware entity vectors. Inverse edges get their own relation IDs."""
 
-    def __init__(self, num_relations, dim=1024, layers=2, heads=8, dropout=0.1, use_checkpoint=True):
+    def __init__(
+        self,
+        num_relations,
+        dim=1024,
+        layers=2,
+        heads=8,
+        dropout=0.1,
+        use_checkpoint=True,
+        geo_mode="none",
+        geo_heads=4,
+        flood_hops=2,
+        flood_degree_penalty=0.0,
+        flood_text_temp=0.0,
+        use_centrality=False,
+        max_degree=128,
+        chunk_size=CHUNK,
+    ):
         super().__init__()
+        if geo_mode not in GEO_MODES:
+            raise ValueError(f"Unknown geo_mode {geo_mode!r}; expected one of {GEO_MODES}")
         self.num_relations = num_relations
+        self.geo_mode = geo_mode
+        self.flood_hops = flood_hops
+        self.flood_degree_penalty = flood_degree_penalty
+        self.flood_text_temp = flood_text_temp
+        self.use_centrality = use_centrality
+        self.max_degree = max_degree
+        effective_geo_heads = geo_heads if geo_mode in ("explicit", "hybrid") else 0
+        self.geo_heads = effective_geo_heads
+
         self.input_norm = nn.LayerNorm(dim)
         self.relation_embeddings = nn.Embedding(2 * num_relations, dim)
-        self.blocks = nn.ModuleList(GraphTransformerBlock(dim, heads, dropout) for _ in range(layers))
+        if geo_mode in ("implicit", "hybrid"):
+            self.geo_encoder = Sphere2VecEncoder(dim=dim, use_uncertainty=(geo_mode == "hybrid"))
+        if use_centrality:
+            self.in_degree_embedding = nn.Embedding(max_degree + 1, dim)
+            self.out_degree_embedding = nn.Embedding(max_degree + 1, dim)
+            self.centrality_gate = nn.Parameter(torch.zeros(1))
+        self.blocks = nn.ModuleList(
+            GraphTransformerBlock(
+                dim,
+                heads,
+                dropout,
+                num_relations=num_relations,
+                geo_heads=effective_geo_heads,
+                chunk_size=chunk_size,
+            )
+            for _ in range(layers)
+        )
         self.output_norm = nn.LayerNorm(dim)
         self.use_checkpoint = use_checkpoint
 
-    def forward(self, features, edge_index, edge_type):
+    def forward(self, features, edge_index, edge_type, coords_deg=None, has_geo=None):
         src = torch.cat([edge_index[0], edge_index[1]])
         dst = torch.cat([edge_index[1], edge_index[0]])
         types = torch.cat([edge_type, edge_type + self.num_relations])
         relations = self.relation_embeddings.weight
         x = self.input_norm(features)
+
+        if self.use_centrality:
+            num_nodes = features.shape[0]
+            in_deg = torch.bincount(dst, minlength=num_nodes).clamp(max=self.max_degree)
+            out_deg = torch.bincount(src, minlength=num_nodes).clamp(max=self.max_degree)
+            deg_emb = self.in_degree_embedding(in_deg) + self.out_degree_embedding(out_deg)
+            x = x + torch.tanh(self.centrality_gate).to(x.dtype) * deg_emb.to(x.dtype)
+
+        edge_log_dist = edge_geo_valid = edge_hop_sum = edge_disp_sum = None
+        if self.geo_mode != "none" and coords_deg is not None and has_geo is not None:
+            if self.geo_mode in ("explicit", "hybrid"):
+                flooded = compute_uncertainty_aware_flooding(
+                    edge_index,
+                    coords_deg,
+                    has_geo,
+                    features.shape[0],
+                    max_hops=self.flood_hops,
+                    node_features=features,
+                    degree_penalty=self.flood_degree_penalty,
+                    text_temp=self.flood_text_temp,
+                )
+                spatial = compute_edge_spatial_features(
+                    src,
+                    dst,
+                    flooded["coords_deg"],
+                    flooded["has_geo"],
+                    flooded["hop_distance"],
+                    flooded["spatial_dispersion"],
+                )
+                edge_log_dist = spatial["edge_log_dist"]
+                edge_geo_valid = spatial["edge_geo_valid"]
+                edge_hop_sum = spatial["edge_hop_sum"]
+                edge_disp_sum = spatial["edge_disp_sum"]
+                if self.geo_mode == "hybrid":
+                    x = x + self.geo_encoder(
+                        flooded["coords_deg"],
+                        flooded["has_geo"],
+                        flooded["hop_distance"],
+                        flooded["spatial_dispersion"],
+                    )
+            elif self.geo_mode == "implicit":
+                x = x + self.geo_encoder(coords_deg, has_geo)
+
         for block in self.blocks:
             if self.use_checkpoint and self.training:
-                x = checkpoint(block, x, src, dst, types, relations, use_reentrant=False)
+                x = checkpoint(
+                    block,
+                    x,
+                    src,
+                    dst,
+                    types,
+                    relations,
+                    edge_log_dist,
+                    edge_geo_valid,
+                    edge_hop_sum,
+                    edge_disp_sum,
+                    use_reentrant=False,
+                )
             else:
-                x = block(x, src, dst, types, relations)
+                x = block(
+                    x,
+                    src,
+                    dst,
+                    types,
+                    relations,
+                    edge_log_dist=edge_log_dist,
+                    edge_geo_valid=edge_geo_valid,
+                    edge_hop_sum=edge_hop_sum,
+                    edge_disp_sum=edge_disp_sum,
+                )
         return self.output_norm(x)
+
+
+class GeoLocationHead(nn.Module):
+    """Auxiliary head predicting unit-sphere (x, y, z) coordinates from entity embeddings."""
+
+    def __init__(self, dim=1024, hidden_dim=512):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.LayerNorm(dim),
+            nn.Linear(dim, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, 3),
+        )
+
+    def forward(self, x):
+        xyz = self.net(x)
+        return xyz / xyz.norm(dim=-1, keepdim=True).clamp_min(1e-8)
 
 
 class ComplExDecoder(nn.Module):
