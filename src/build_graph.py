@@ -90,6 +90,10 @@ def main():
     parser.add_argument("--data", type=Path, default=Path("data/dbpedia"))
     parser.add_argument("--region", choices=REGIONS, default="usa")
     parser.add_argument("--out", type=Path, help="default: ignore/graph/<region>_geo_place")
+    parser.add_argument("--core-dir", type=Path,
+                        help="Directory containing core entities.parquet and embeddings.npy.")
+    parser.add_argument("--neighbour-dir", type=Path,
+                        help="Directory containing neighbour entities.parquet and embeddings.npy.")
     parser.add_argument("--holdout", type=float, default=0.1, help="fraction of core entities for valid and for test")
     parser.add_argument("--max-holdout-links", type=int,
                         help="never hold out entities with more links, so that a few hubs do not dominate the test")
@@ -97,7 +101,10 @@ def main():
     args = parser.parse_args()
     args.out = args.out or Path(f"ignore/graph/{args.region}_geo_place")
     args.out.mkdir(parents=True, exist_ok=True)
-    runs = RUNS[args.region]
+    runs = {
+        "core": args.core_dir or RUNS[args.region]["core"],
+        "neighbour": args.neighbour_dir or RUNS[args.region]["neighbour"],
+    }
 
     nodes = load_nodes(runs)
     index = dict(zip(nodes.entity, nodes.node))
@@ -114,7 +121,13 @@ def main():
 
     nodes.to_parquet(args.out / "nodes.parquet", index=False)
     edges.to_parquet(args.out / "edges.parquet", index=False)
-    tensors = {"region": args.region, "num_nodes": len(nodes), "relations": relations, "feature_rows": {}}
+    tensors = {
+        "region": args.region,
+        "num_nodes": len(nodes),
+        "relations": relations,
+        "feature_rows": {},
+        "feature_dirs": {source: str(run) for source, run in runs.items()},
+    }
     for source in runs:
         mask = nodes.source == source
         tensors["feature_rows"][source] = (
@@ -150,8 +163,10 @@ def load_features(graph):
     """Assemble the (num_nodes, 1024) feature matrix from the embedding runs."""
     features = torch.zeros(graph["num_nodes"], 1024)
     runs = RUNS[graph.get("region", "usa")]
+    feature_dirs = graph.get("feature_dirs", {})
     for source, (node_ids, rows) in graph["feature_rows"].items():
-        matrix = np.load(runs[source] / "embeddings.npy", mmap_mode="r")
+        run_dir = Path(feature_dirs[source]) if source in feature_dirs else runs[source]
+        matrix = np.load(run_dir / "embeddings.npy", mmap_mode="r")
         features[node_ids] = torch.from_numpy(np.ascontiguousarray(matrix[rows.numpy()]))
     return features
 

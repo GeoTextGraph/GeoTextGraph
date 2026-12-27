@@ -131,7 +131,7 @@ def first_sentences(text, count=2):
     return " ".join(sentences)
 
 
-def select_entities(data, region):
+def select_entities(data, region, include_ungrounded=False):
     lat, long_, linked = {}, {}, set()
     for line in triples(data / "geo_coordinates_mappingbased_en.ttl"):
         subject, predicate, obj = line.split(b" ", 2)
@@ -144,10 +144,14 @@ def select_entities(data, region):
             subject, predicate, obj = line.split(b" ", 2)
             if predicate == COUNTRY and obj.startswith(b"<") and iri(obj) in region["countries"]:
                 linked.add(subject)
-    selected = linked & lat.keys() & long_.keys()
+    selected = set(linked) if include_ungrounded else (linked & lat.keys() & long_.keys())
     if region["box"]:
         south, north, west, east = region["box"]
-        inside = {s for s in selected if south <= lat[s] <= north and west <= long_[s] <= east}
+        inside = {
+            s for s in selected
+            if (s not in lat or s not in long_)
+            or (south <= lat[s] <= north and west <= long_[s] <= east)
+        }
         print(f"Dropped {len(selected) - len(inside)} linked entities with coordinates outside the region", flush=True)
         selected = inside
     return {iri(subject) for subject in selected}
@@ -185,7 +189,7 @@ def coordinates(data, entities):
     return lat, long_
 
 
-def select_neighbours(data, core, hubs):
+def select_neighbours(data, core, hubs, min_core_links=MIN_CORE_LINKS):
     """Entities outside the core linked by a place relation to at least two core entities."""
     links = defaultdict(set)
     for line in triples(data / "mappingbased_objects_en.ttl"):
@@ -204,7 +208,7 @@ def select_neighbours(data, core, hubs):
             continue
         if other.startswith(DBR) and other not in hubs:
             links[other].add(inner)
-    return {entity for entity, inner in links.items() if len(inner) >= MIN_CORE_LINKS}
+    return {entity for entity, inner in links.items() if len(inner) >= min_core_links}
 
 
 def collect(data, entities):
@@ -299,18 +303,22 @@ def main():
     parser.add_argument("--neighbours-of", type=Path,
                         help="entities.parquet of the core set; select its outside neighbours instead.")
     parser.add_argument("--region", choices=REGIONS, default="usa")
+    parser.add_argument("--include-ungrounded", action="store_true",
+                        help="Include region entities without explicit lat/long coordinates in the core set.")
+    parser.add_argument("--min-core-links", type=int, default=MIN_CORE_LINKS,
+                        help="Minimum directed links to the core set required for outside neighbours.")
     args = parser.parse_args()
     region = REGIONS[args.region]
 
     if args.neighbours_of:
         core = set(pd.read_parquet(args.neighbours_of)["entity"])
-        entities = select_neighbours(args.data, core, region["hubs"])
+        entities = select_neighbours(args.data, core, region["hubs"], min_core_links=args.min_core_links)
         print(f"Selected {len(entities)} neighbours of {len(core)} core entities", flush=True)
     elif args.region == "world":
         entities = select_world(args.data)
         print(f"Selected {len(entities):,} entities", flush=True)
     else:
-        entities = select_entities(args.data, region)
+        entities = select_entities(args.data, region, include_ungrounded=args.include_ungrounded)
         print(f"Selected {len(entities)} entities", flush=True)
     kinds, types, class_count, literals, abstracts = collect(args.data, entities)
 
