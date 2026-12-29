@@ -1,4 +1,4 @@
-"""Build the place-relation graph over the embedded US entities with entity-disjoint splits.
+"""Build the place-relation graph over the embedded US or European entities with entity-disjoint splits.
 
 Nodes are the rows of the core and neighbour embedding runs, minus DBpedia intermediate
 "__" nodes. Edges are DBpedia place relations (subject -> object) between two nodes.
@@ -8,6 +8,7 @@ targets, so evaluation measures how the model places entities it has never seen.
 
 Usage:
     python src/build_graph.py
+    python src/build_graph.py --region europe --max-holdout-links 500
 """
 
 import argparse
@@ -21,11 +22,14 @@ import numpy as np
 import pandas as pd
 import torch
 
-from build_entity_texts import HUBS, PLACE_RELATIONS, iri, triples
+from build_entity_texts import PLACE_RELATIONS, REGIONS, iri, triples
 
 RUNS = {
-    "core": Path("ignore/embeddings/qwen3-0.6b_usa_geo"),
-    "neighbour": Path("ignore/embeddings/qwen3-0.6b_usa_geo_neighbours"),
+    region: {
+        "core": Path(f"ignore/embeddings/qwen3-0.6b_{region}_geo"),
+        "neighbour": Path(f"ignore/embeddings/qwen3-0.6b_{region}_geo_neighbours"),
+    }
+    for region in REGIONS
 }
 DBO = "http://dbpedia.org/ontology/"
 GEO_LAT = "<http://www.w3.org/2003/01/geo/wgs84_pos#lat>"
@@ -33,9 +37,9 @@ GEO_LONG = "<http://www.w3.org/2003/01/geo/wgs84_pos#long>"
 GEO_TRIPLE = re.compile(r'^<([^>]+)> (<[^>]+>) "([^"]+)"')
 
 
-def load_nodes():
+def load_nodes(runs):
     frames = []
-    for source, run in RUNS.items():
+    for source, run in runs.items():
         frame = pd.read_parquet(run / "entities.parquet", columns=["row", "entity"])
         frame["source"] = source
         frames.append(frame)
@@ -46,7 +50,7 @@ def load_nodes():
     return nodes
 
 
-def load_edges(data, index):
+def load_edges(data, index, hubs):
     seen = set()
     for line in triples(data / "mappingbased_objects_en.ttl"):
         subject, predicate, obj = line.split(b" ", 2)
@@ -56,7 +60,7 @@ def load_edges(data, index):
         if relation not in PLACE_RELATIONS:
             continue
         source, target = iri(subject), iri(obj)
-        if source in HUBS or target in HUBS or source == target:
+        if source in hubs or target in hubs or source == target:
             continue
         if source in index and target in index:
             seen.add((index[source], relation[len(DBO):], index[target]))
@@ -84,8 +88,9 @@ def load_node_coordinates(path, entities):
     return coords, has_geo
 
 
-def split_entities(nodes, edges, fraction, seed):
-    linked = set(edges["head"]) | set(edges["tail"])
+def split_entities(nodes, edges, fraction, seed, max_links=None):
+    links = pd.concat([edges["head"], edges["tail"]]).value_counts()
+    linked = links.index if max_links is None else links.index[links <= max_links]
     candidates = nodes[(nodes.source == "core") & nodes.node.isin(linked)].node.to_numpy()
     rng = np.random.default_rng(seed)
     rng.shuffle(candidates)
@@ -108,29 +113,47 @@ def assign_edges(edges, split):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data", type=Path, default=Path("data/dbpedia"))
-    parser.add_argument("--out", type=Path, default=Path("ignore/graph/usa_geo_place"))
+    parser.add_argument("--region", choices=REGIONS, default="usa")
+    parser.add_argument("--out", type=Path, help="default: ignore/graph/<region>_geo_place")
+    parser.add_argument("--core-dir", type=Path,
+                        help="Directory containing core entities.parquet and embeddings.npy.")
+    parser.add_argument("--neighbour-dir", type=Path,
+                        help="Directory containing neighbour entities.parquet and embeddings.npy.")
     parser.add_argument("--holdout", type=float, default=0.1, help="fraction of core entities for valid and for test")
+    parser.add_argument("--max-holdout-links", type=int,
+                        help="never hold out entities with more links, so that a few hubs do not dominate the test")
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
+    args.out = args.out or Path(f"ignore/graph/{args.region}_geo_place")
     args.out.mkdir(parents=True, exist_ok=True)
+    runs = {
+        "core": args.core_dir or RUNS[args.region]["core"],
+        "neighbour": args.neighbour_dir or RUNS[args.region]["neighbour"],
+    }
 
-    nodes = load_nodes()
+    nodes = load_nodes(runs)
     index = dict(zip(nodes.entity, nodes.node))
     print(f"{len(nodes):,} nodes")
-    edges = load_edges(args.data, index)
+    edges = load_edges(args.data, index, REGIONS[args.region]["hubs"])
     relations = sorted(edges.relation.unique())
     edges["relation_id"] = edges.relation.map({name: i for i, name in enumerate(relations)})
     print(f"{len(edges):,} edges, {len(relations)} relations")
 
-    nodes["split"] = split_entities(nodes, edges, args.holdout, args.seed)
+    nodes["split"] = split_entities(nodes, edges, args.holdout, args.seed, args.max_holdout_links)
     edges["split"] = assign_edges(edges, nodes.split.to_numpy())
     degree = np.bincount(np.concatenate([edges["head"], edges["tail"]]), minlength=len(nodes))
     nodes["degree"] = degree
 
     nodes.to_parquet(args.out / "nodes.parquet", index=False)
     edges.to_parquet(args.out / "edges.parquet", index=False)
-    tensors = {"num_nodes": len(nodes), "relations": relations, "feature_rows": {}}
-    for source in RUNS:
+    tensors = {
+        "region": args.region,
+        "num_nodes": len(nodes),
+        "relations": relations,
+        "feature_rows": {},
+        "feature_dirs": {source: str(run) for source, run in runs.items()},
+    }
+    for source in runs:
         mask = nodes.source == source
         tensors["feature_rows"][source] = (
             torch.tensor(nodes.node[mask].to_numpy()), torch.tensor(nodes.row[mask].to_numpy()))
@@ -150,6 +173,7 @@ def main():
     torch.save(tensors, args.out / "graph.pt")
 
     meta = {
+        "region": args.region,
         "nodes": int(len(nodes)),
         "nodes_by_source": nodes.source.value_counts().to_dict(),
         "isolated_nodes": int((degree == 0).sum()),
@@ -159,8 +183,9 @@ def main():
         "nodes_by_split": nodes.split.value_counts().to_dict(),
         "relations": dict(Counter(edges.relation).most_common()),
         "holdout": args.holdout,
+        "max_holdout_links": args.max_holdout_links,
         "seed": args.seed,
-        "features": {source: str(run / "embeddings.npy") for source, run in RUNS.items()},
+        "features": {source: str(run / "embeddings.npy") for source, run in runs.items()},
         "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
     (args.out / "meta.json").write_text(json.dumps(meta, indent=2))
@@ -170,8 +195,11 @@ def main():
 def load_features(graph):
     """Assemble the (num_nodes, 1024) feature matrix from the embedding runs."""
     features = torch.zeros(graph["num_nodes"], 1024)
+    runs = RUNS[graph.get("region", "usa")]
+    feature_dirs = graph.get("feature_dirs", {})
     for source, (node_ids, rows) in graph["feature_rows"].items():
-        matrix = np.load(RUNS[source] / "embeddings.npy", mmap_mode="r")
+        run_dir = Path(feature_dirs[source]) if source in feature_dirs else runs[source]
+        matrix = np.load(run_dir / "embeddings.npy", mmap_mode="r")
         features[node_ids] = torch.from_numpy(np.ascontiguousarray(matrix[rows.numpy()]))
     return features
 

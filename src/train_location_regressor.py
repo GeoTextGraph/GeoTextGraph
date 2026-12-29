@@ -79,7 +79,8 @@ def summarize(errors):
     return result
 
 
-def train(x, y, split, args, log, device):
+def train(x, y, split, args, log, device=None):
+    device = x.device if device is None else device
     torch.manual_seed(args.seed)
     if device.type == "cuda":
         torch.cuda.manual_seed_all(args.seed)
