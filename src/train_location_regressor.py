@@ -83,7 +83,7 @@ def train(x, y, split, args, log):
     torch.manual_seed(args.seed)
     model = nn.Sequential(
         nn.LayerNorm(x.shape[1]), nn.Linear(x.shape[1], args.hidden), nn.GELU(), nn.Dropout(args.dropout),
-        nn.Linear(args.hidden, args.hidden), nn.GELU(), nn.Dropout(args.dropout), nn.Linear(args.hidden, 3))
+        nn.Linear(args.hidden, args.hidden), nn.GELU(), nn.Dropout(args.dropout), nn.Linear(args.hidden, 3)).to(x.device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, args.epochs)
     train_ids, valid_ids = split["train"], split["valid"]

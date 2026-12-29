@@ -59,6 +59,7 @@ def parse_args():
     p.add_argument("--dropout", type=float, default=0.1)
     p.add_argument("--hidden-per-step", type=int, default=4000)
     p.add_argument("--neighbours", type=int, nargs=2, default=(16, 8))
+    p.add_argument("--max-queries-per-entity", type=int, default=500, help="random links asked about a hidden entity per step")
     p.add_argument("--negatives", type=int, default=4096)
     p.add_argument("--weight-decay", type=float, default=0.01)
     # stage 1
@@ -251,6 +252,15 @@ def make_queries(head, relation, tail, new):
     return torch.where(head_new, head, tail), relation, torch.where(head_new, tail, head), head_new
 
 
+def keep_per_group(group, limit):
+    """Positions of at most `limit` random items for every value in `group`."""
+    order = torch.randperm(len(group), device=group.device)
+    order = order[torch.argsort(group[order], stable=True)]
+    sorted_group = group[order].contiguous()
+    position = torch.arange(len(order), device=group.device) - torch.searchsorted(sorted_group, sorted_group)
+    return order[position < limit]
+
+
 def sample_graph(needed, visible):
     """The part of the visible graph the two GNN layers need for the entities in the mask `needed`.
 
@@ -262,11 +272,7 @@ def sample_graph(needed, visible):
     included, frontier, chosen = needed.clone(), needed, []
     for limit in ARGS.neighbours:
         links = frontier[receiver].nonzero().squeeze(1)
-        links = links[torch.randperm(len(links), device=links.device)]
-        links = links[torch.argsort(receiver[links], stable=True)]
-        group = receiver[links].contiguous()
-        position = torch.arange(len(links), device=links.device) - torch.searchsorted(group, group)
-        links = links[position < limit]
+        links = links[keep_per_group(receiver[links], limit)]
         chosen.append(links)
         reached = torch.zeros_like(included)
         reached[source[links]] = True
@@ -282,6 +288,10 @@ def sample_graph(needed, visible):
 def prepare_step(hidden, negatives, also_needed=None):
     """Questions about the hidden entities and the sampled graph that answers them, in local numbering."""
     anchor, relation, target, predict_tail = make_queries(train_head, train_relation, train_tail, hidden)
+    # A hidden hub such as a country would otherwise bring hundreds of thousands of questions
+    # and a subgraph of millions of entities; evaluation entities have at most 500 links too.
+    keep = keep_per_group(anchor, ARGS.max_queries_per_entity)
+    anchor, relation, target, predict_tail = anchor[keep], relation[keep], target[keep], predict_tail[keep]
     needed = torch.zeros(NUM_NODES, dtype=torch.bool, device=DEVICE)
     for ids in (anchor, target, negatives, also_needed):
         if ids is not None:
