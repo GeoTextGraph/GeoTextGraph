@@ -7,6 +7,7 @@ Usage:
 
 import argparse
 import bz2
+import http.client
 import shutil
 import urllib.error
 import urllib.request
@@ -64,7 +65,7 @@ def main():
                     tmp_path.replace(archive_path)
                     downloaded = True
                     break
-                except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
                     print(f"[warn] failed from {base}: {exc}", flush=True)
                     if tmp_path.exists():
                         tmp_path.unlink()

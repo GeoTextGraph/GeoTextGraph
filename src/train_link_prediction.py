@@ -128,9 +128,9 @@ def evaluate(
         a_dev = anchor[part].to(device)
         r_dev = relation[part].to(device)
         p_dev = predict_tail[part].to(device)
-        with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=amp_dtype is not None):
-            q_vec = decoder.query(z[a_dev], r_dev, p_dev).float()
-            scores = (q_vec @ z.T).cpu()
+        # Scores in float32: low-precision ties would all count in the true answer's favour.
+        q_vec = decoder.query(z[a_dev], r_dev, p_dev).float()
+        scores = (q_vec @ z.T).cpu()
         true_scores = scores[torch.arange(scores.shape[0]), target[part]].clone()
         for row, (a, r, p) in enumerate(zip(anchor[part], relation[part], predict_tail[part])):
             scores[row, torch.from_numpy(filt.known(a, r, p))] = -math.inf
@@ -173,13 +173,14 @@ def main():
     parser.add_argument("--use-centrality", action="store_true")
     parser.add_argument("--geo-mask-prob", type=float, default=0.15)
     parser.add_argument("--aux-geo-loss-weight", type=float, default=0.0)
-    parser.add_argument("--mask-eval-geo", action="store_true")
+    parser.add_argument("--mask-eval-geo", action=argparse.BooleanOptionalAction, default=True,
+                        help="hide validation/test coordinates at evaluation and in the saved embeddings (default)")
     parser.add_argument("--coordinates", type=Path, default=Path("data/dbpedia/geo_coordinates_mappingbased_en.ttl"))
     parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
     parser.add_argument("--precision", choices=("auto", "fp32", "fp16", "bf16"), default="auto")
     parser.add_argument("--chunk-size", type=int, default=32768)
     parser.add_argument("--no-checkpoint", action="store_true")
-    parser.add_argument("--resume", action="store_true", help="resume training from run/model.pt if present")
+    parser.add_argument("--resume", action="store_true", help="resume training from run/last.pt (or model.pt) if present")
     args = parser.parse_args()
 
     device, amp_dtype, prec_name = resolve_device_and_amp(args.device, args.precision)
@@ -227,6 +228,14 @@ def main():
         coords_deg = coords_deg.to(device)
     if has_geo is not None:
         has_geo = has_geo.to(device)
+    # Validation and test entities are new entities: their coordinates are never a training
+    # input or target (they are what the location regressor is evaluated on).
+    train_has_geo = None
+    if has_geo is not None:
+        held_out = torch.zeros(num_nodes, dtype=torch.bool, device=device)
+        held_out[graph["valid_nodes"].to(device)] = True
+        held_out[graph["test_nodes"].to(device)] = True
+        train_has_geo = has_geo & ~held_out
 
     encoder = EntityGraphEncoder(
         num_relations,
@@ -263,14 +272,26 @@ def main():
 
     best, history, started = -1.0, [], time.time()
     start_step = 1
-    if args.resume and (run / "model.pt").exists():
-        ckpt_state = torch.load(run / "model.pt", map_location=device, weights_only=False)
+    resume_path = next((p for p in (run / "last.pt", run / "model.pt") if p.exists()), None) if args.resume else None
+    if resume_path is not None and "optimizer" in torch.load(resume_path, map_location="cpu", weights_only=False):
+        ckpt_state = torch.load(resume_path, map_location=device, weights_only=False)
         encoder.load_state_dict(ckpt_state["encoder"])
         decoder.load_state_dict(ckpt_state["decoder"])
         if geo_head is not None and "geo_head" in ckpt_state:
             geo_head.load_state_dict(ckpt_state["geo_head"])
-        if "optimizer" in ckpt_state:
-            optimizer.load_state_dict(ckpt_state["optimizer"])
+        optimizer.load_state_dict(ckpt_state["optimizer"])
+        schedule.load_state_dict(ckpt_state["scheduler"])
+        scaler.load_state_dict(ckpt_state["scaler"])
+        best, history = ckpt_state["best"], ckpt_state["history"]
+        start_step = int(ckpt_state["step"]) + 1
+        log(f"resumed from step {ckpt_state['step']} in {resume_path.name} (best valid sample mrr {best:.4f})", log_path)
+    elif resume_path is not None:
+        # An older best-step checkpoint without optimizer state: continue from that step.
+        ckpt_state = torch.load(resume_path, map_location=device, weights_only=False)
+        encoder.load_state_dict(ckpt_state["encoder"])
+        decoder.load_state_dict(ckpt_state["decoder"])
+        if geo_head is not None and "geo_head" in ckpt_state:
+            geo_head.load_state_dict(ckpt_state["geo_head"])
         resumed_step = int(ckpt_state["step"])
         for _ in range(resumed_step):
             schedule.step()
@@ -305,7 +326,7 @@ def main():
                 # Without message passing each node is encoded independently: encode only the nodes in use.
                 needed = torch.unique(torch.cat([anchor, target, negatives]))
                 needed_coords = coords_deg[needed] if coords_deg is not None else None
-                needed_has_geo = has_geo[needed] if has_geo is not None else None
+                needed_has_geo = (train_has_geo & ~hidden)[needed] if train_has_geo is not None else None
                 encoded = encoder(
                     features[needed], empty_index, empty_type, coords_deg=needed_coords, has_geo=needed_has_geo
                 )
@@ -316,9 +337,10 @@ def main():
             else:
                 step_has_geo = None
                 geo_dropped = None
-                if has_geo is not None and args.geo_mode != "none":
-                    geo_dropped = has_geo & (~hidden) & (torch.rand(num_nodes, device=device) < args.geo_mask_prob)
-                    step_has_geo = has_geo & (~hidden) & (~geo_dropped)
+                if train_has_geo is not None and args.geo_mode != "none":
+                    visible_geo = train_has_geo & ~hidden
+                    geo_dropped = visible_geo & (torch.rand(num_nodes, device=device) < args.geo_mask_prob)
+                    step_has_geo = visible_geo & ~geo_dropped
                 z = encoder(
                     features,
                     train_edge_index[:, visible],
@@ -375,6 +397,13 @@ def main():
                 if geo_head is not None:
                     ckpt["geo_head"] = geo_head.state_dict()
                 torch.save(ckpt, run / "model.pt")
+            last = {"encoder": encoder.state_dict(), "decoder": decoder.state_dict(), "step": step,
+                    "optimizer": optimizer.state_dict(), "scheduler": schedule.state_dict(),
+                    "scaler": scaler.state_dict(), "best": best, "history": history}
+            if geo_head is not None:
+                last["geo_head"] = geo_head.state_dict()
+            torch.save(last, run / "last.pt.tmp")
+            (run / "last.pt.tmp").replace(run / "last.pt")
 
     state = torch.load(run / "model.pt", map_location=device, weights_only=False)
     encoder.load_state_dict(state["encoder"])

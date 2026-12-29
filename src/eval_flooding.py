@@ -27,7 +27,8 @@ def haversine_km(c1, c2):
 
 def summarize_errors(errs):
     if errs.numel() == 0:
-        return {"count": 0}
+        nan = float("nan")
+        return {"count": 0, "median_km": nan, "mean_km": nan, "p90_km": nan, "within_25km": nan, "within_100km": nan}
     errs = errs.double()
     return {
         "count": int(errs.numel()),

@@ -36,9 +36,10 @@ def resolve_device_and_dtype(device_arg, precision_arg):
     if device == "cpu":
         return "cpu", torch.float32, "fp32"
     if precision_arg == "auto":
+        # Qwen activations can overflow in fp16, so GPUs without bf16 (T4, P100) use fp32.
         if torch.cuda.is_bf16_supported():
             return "cuda", torch.bfloat16, "bf16"
-        return "cuda", torch.float16, "fp16"
+        return "cuda", torch.float32, "fp32"
     mapping = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}
     return "cuda", mapping[precision_arg], precision_arg
 
@@ -72,7 +73,9 @@ def main():
     if args.limit:
         frame = frame.iloc[:args.limit]
     texts = frame["text"].tolist()
-    parts_dir = args.run_dir / ("parts" if not args.limit else f"parts_limit_{args.limit}")
+    # One parts folder per precision, so a resumed run never mixes fp32 and bf16 vectors.
+    parts_name = "parts" if prec_name == "fp32" else f"parts_{prec_name}"
+    parts_dir = args.run_dir / (parts_name if not args.limit else f"{parts_name}_limit_{args.limit}")
     parts_dir.mkdir(parents=True, exist_ok=True)
 
     started = time.perf_counter()
@@ -98,6 +101,8 @@ def main():
             normalize_embeddings=False,
             show_progress_bar=False,
         ).astype(np.float32)
+        if not np.isfinite(vectors).all():
+            raise FloatingPointError(f"non-finite vectors in rows {start}-{end - 1} ({prec_name}); try --precision fp32")
         np.save(path, vectors)
         done += end - start
         elapsed = time.perf_counter() - run_start
