@@ -13,6 +13,7 @@ Usage:
 
 import argparse
 import json
+import re
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,6 +32,9 @@ RUNS = {
     for region in REGIONS
 }
 DBO = "http://dbpedia.org/ontology/"
+GEO_LAT = "<http://www.w3.org/2003/01/geo/wgs84_pos#lat>"
+GEO_LONG = "<http://www.w3.org/2003/01/geo/wgs84_pos#long>"
+GEO_TRIPLE = re.compile(r'^<([^>]+)> (<[^>]+>) "([^"]+)"')
 
 
 def load_nodes(runs):
@@ -61,6 +65,27 @@ def load_edges(data, index, hubs):
         if source in index and target in index:
             seen.add((index[source], relation[len(DBO):], index[target]))
     return pd.DataFrame(sorted(seen), columns=["head", "relation", "tail"])
+
+
+def load_node_coordinates(path, entities):
+    """Load (coords_deg [N, 2], has_geo [N]) from DBpedia coordinates TTL."""
+    wanted, lat, lon = set(entities), {}, {}
+    with open(path, encoding="utf-8") as stream:
+        for line in stream:
+            match = GEO_TRIPLE.match(line)
+            if not match or match.group(1) not in wanted:
+                continue
+            target = lat if match.group(2) == GEO_LAT else lon if match.group(2) == GEO_LONG else None
+            if target is not None:
+                target.setdefault(match.group(1), float(match.group(3)))
+    coords = torch.zeros(len(entities), 2, dtype=torch.float32)
+    has_geo = torch.zeros(len(entities), dtype=torch.bool)
+    for idx, entity in enumerate(entities):
+        if entity in lat and entity in lon:
+            coords[idx, 0] = lat[entity]
+            coords[idx, 1] = lon[entity]
+            has_geo[idx] = True
+    return coords, has_geo
 
 
 def split_entities(nodes, edges, fraction, seed, max_links=None):
@@ -138,6 +163,13 @@ def main():
         tensors[f"{name}_edge_type"] = torch.tensor(part.relation_id.to_numpy(), dtype=torch.long)
     for name in ("train", "valid", "test"):
         tensors[f"{name}_nodes"] = torch.tensor(nodes.node[nodes.split == name].to_numpy(), dtype=torch.long)
+    coord_path = args.data / "geo_coordinates_mappingbased_en.ttl"
+    geo_grounded = 0
+    if coord_path.exists():
+        coords_deg, has_geo = load_node_coordinates(coord_path, nodes.entity.tolist())
+        tensors["coords_deg"] = coords_deg
+        tensors["has_geo"] = has_geo
+        geo_grounded = int(has_geo.sum().item())
     torch.save(tensors, args.out / "graph.pt")
 
     meta = {
@@ -145,6 +177,7 @@ def main():
         "nodes": int(len(nodes)),
         "nodes_by_source": nodes.source.value_counts().to_dict(),
         "isolated_nodes": int((degree == 0).sum()),
+        "geo_grounded_nodes": geo_grounded,
         "edges": int(len(edges)),
         "edges_by_split": edges.split.value_counts().to_dict(),
         "nodes_by_split": nodes.split.value_counts().to_dict(),

@@ -79,34 +79,40 @@ def summarize(errors):
     return result
 
 
-def train(x, y, split, args, log):
+def train(x, y, split, args, log, device=None):
+    device = x.device if device is None else device
     torch.manual_seed(args.seed)
+    if device.type == "cuda":
+        torch.cuda.manual_seed_all(args.seed)
     model = nn.Sequential(
         nn.LayerNorm(x.shape[1]), nn.Linear(x.shape[1], args.hidden), nn.GELU(), nn.Dropout(args.dropout),
-        nn.Linear(args.hidden, args.hidden), nn.GELU(), nn.Dropout(args.dropout), nn.Linear(args.hidden, 3)).to(x.device)
+        nn.Linear(args.hidden, args.hidden), nn.GELU(), nn.Dropout(args.dropout), nn.Linear(args.hidden, 3)).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, args.epochs)
-    train_ids, valid_ids = split["train"], split["valid"]
+    x_dev, y_dev = x.to(device), y.to(device)
+    train_ids = split["train"].to(device)
+    valid_ids = split["valid"].to(device)
     best, best_state = float("inf"), None
     for epoch in range(1, args.epochs + 1):
         model.train()
-        order = train_ids[torch.randperm(len(train_ids))]
+        order = train_ids[torch.randperm(len(train_ids), device=device)]
         for start in range(0, len(order), args.batch_size):
             batch = order[start:start + args.batch_size]
-            loss = distance_km(model(x[batch]), y[batch]).mean()
+            loss = distance_km(model(x_dev[batch]), y_dev[batch]).mean()
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
         schedule.step()
         model.eval()
         with torch.no_grad():
-            valid = distance_km(model(x[valid_ids]), y[valid_ids])
+            valid = distance_km(model(x_dev[valid_ids]), y_dev[valid_ids])
         median = valid.median().item()
         if median < best:
-            best, best_state = median, {k: v.clone() for k, v in model.state_dict().items()}
+            best, best_state = median, {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
         if epoch % 5 == 0 or epoch == 1:
             log(f"  epoch {epoch:3d} train loss {loss.item():7.1f} km, valid mean {valid.mean().item():7.1f} km, "
                 f"median {median:6.1f} km")
+    model = model.cpu()
     model.load_state_dict(best_state)
     model.eval()
     return model
@@ -126,7 +132,9 @@ def main():
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
     args = parser.parse_args()
+    device = torch.device("cuda" if args.device == "auto" and torch.cuda.is_available() else "cpu" if args.device == "auto" else args.device)
     args.out.mkdir(parents=True, exist_ok=True)
     log_path = args.out / "train.log"
 
@@ -160,8 +168,8 @@ def main():
         else:
             matrix = torch.from_numpy(np.load(args.runs / name / "entity_embeddings.npy"))
         x = matrix[torch.from_numpy(core.node.to_numpy())].float()
-        log(f"{name}: training on {tuple(x.shape)}")
-        model = train(x, y, split, args, log)
+        log(f"{name}: training on {tuple(x.shape)} ({device})")
+        model = train(x, y, split, args, log, device)
         with torch.no_grad():
             predicted = model(x)
         results[name] = {}

@@ -99,7 +99,7 @@ def main():
     for name in args.features:
         x = torch.from_numpy(np.load(FEATURES[name], mmap_mode="r")[rows].astype(np.float32)).to(device)
         log(f"{name}: training on {tuple(x.shape)} ({device.type})")
-        model = train(x, y, split, args, log)
+        model = train(x, y, split, args, log).to(device)
         with torch.no_grad():
             predicted = torch.cat([model(x[i:i + 65536]) for i in range(0, len(x), 65536)])
         results[name], errors = report(predicted)
