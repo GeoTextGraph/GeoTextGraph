@@ -12,8 +12,8 @@ endpoint is ranked against all nodes, with other true answers filtered out.
 baseline.
 
 Usage:
-    python src/train_link_prediction.py --name transformer
-    python src/train_link_prediction.py --name text --no-graph
+    python -m geotextgraph.train.link_prediction --name transformer
+    python -m geotextgraph.train.link_prediction --name text --no-graph
 """
 
 import argparse
@@ -28,9 +28,9 @@ import pandas as pd
 import torch
 from torch import nn
 
-from build_graph import load_features, load_node_coordinates
-from geo_encoding import latlon_to_unit_xyz
-from models import GEO_MODES, ComplExDecoder, EntityGraphEncoder, GeoLocationHead
+from geotextgraph.data.graph import load_features, load_node_coordinates
+from geotextgraph.model.geo_encoding import latlon_to_unit_xyz
+from geotextgraph.model.gnn import GEO_MODES, ComplExDecoder, EntityGraphEncoder, GeoLocationHead
 
 
 def log(message, path):

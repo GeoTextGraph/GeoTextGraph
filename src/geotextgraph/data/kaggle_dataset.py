@@ -4,9 +4,9 @@ The default is the embedded entities of one region with their graph, for trainin
 nodes.parquet describe the same entity.
 
 Usage:
-    python src/build_kaggle_dataset.py
-    python src/build_kaggle_dataset.py --region europe
-    python src/build_kaggle_dataset.py --europe-texts
+    python -m geotextgraph.data.kaggle_dataset
+    python -m geotextgraph.data.kaggle_dataset --region europe
+    python -m geotextgraph.data.kaggle_dataset --europe-texts
 
 The last form packs the European texts that still have to be embedded, plus some US texts
 with their known vectors to check that Kaggle reproduces them.
@@ -20,8 +20,8 @@ import numpy as np
 import pandas as pd
 import torch
 
-from build_entity_texts import REGIONS
-from build_graph import RUNS, load_features
+from geotextgraph.data.entity_texts import REGIONS
+from geotextgraph.data.graph import RUNS, load_features
 
 
 CHECK_TEXTS = 64

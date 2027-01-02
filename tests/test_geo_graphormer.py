@@ -1,20 +1,15 @@
 """Tests for Geo-Biased Graphormer, Sphere2VecEncoder, and uncertainty-aware flooding."""
 
-import sys
-from pathlib import Path
-
 import torch
 from torch import nn
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-
-from geo_encoding import (
+from geotextgraph.model.geo_encoding import (
     Sphere2VecEncoder,
     compute_edge_spatial_features,
     compute_uncertainty_aware_flooding,
     latlon_to_unit_xyz,
 )
-from models import GEO_MODES, ComplExDecoder, EntityGraphEncoder, GeoLocationHead, RelationAttention
+from geotextgraph.model.gnn import GEO_MODES, ComplExDecoder, EntityGraphEncoder, GeoLocationHead, RelationAttention
 
 
 def test_backwards_compatibility():
@@ -201,8 +196,8 @@ def test_mini_inductive_training_loop():
 
 
 def test_cuda_amp_and_imports():
-    import download_dbpedia
-    import embed_entities
+    from geotextgraph.data import download as download_dbpedia
+    from geotextgraph.embed import qwen as embed_entities
 
     assert hasattr(download_dbpedia, "main")
     assert hasattr(embed_entities, "resolve_device_and_dtype")

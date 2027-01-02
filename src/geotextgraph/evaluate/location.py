@@ -1,6 +1,6 @@
 """Predict entity latitude and longitude from entity embeddings and measure the error in km.
 
-Uses the entity splits of the graph (src/build_graph.py): train on training core entities,
+Uses the entity splits of the graph (src/geotextgraph/data/graph.py): train on training core entities,
 select the epoch on validation, report on test. Test entities were never linked in the
 graph during GNN training, so their graph-transformer vectors come from text alone.
 
@@ -13,8 +13,8 @@ Feature sets:
     graph_transformer  output of the link-prediction graph transformer
 
 Usage:
-    python src/train_location_regressor.py
-    python src/train_location_regressor.py --features graph_transformer
+    python -m geotextgraph.evaluate.location
+    python -m geotextgraph.evaluate.location --features graph_transformer
 """
 
 import argparse
@@ -28,7 +28,7 @@ import pandas as pd
 import torch
 from torch import nn
 
-from build_graph import load_features
+from geotextgraph.data.graph import load_features
 
 EARTH_RADIUS_KM = 6371.0
 LAT = "<http://www.w3.org/2003/01/geo/wgs84_pos#lat>"

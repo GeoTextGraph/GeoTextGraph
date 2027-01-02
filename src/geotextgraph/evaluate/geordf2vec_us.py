@@ -6,12 +6,12 @@ export: write the graph as a subject,predicate,object CSV for the authors' geo_r
         stay hidden; GeoRDF2Vec's flooding assigns them a geometry from their neighbours.
 vectors: read a trained word2vec model and save one vector per graph node, aligned with
         nodes.parquet, as ignore/runs/<name>/entity_embeddings.npy (zeros where missing),
-        so src/train_location_regressor.py can use it as a feature set.
+        so src/geotextgraph/evaluate/location.py can use it as a feature set.
 
 Usage (Python 3.12 environment with gensim):
-    py -3.12 src/geordf2vec_us.py export
+    py -3.12 -m geotextgraph.evaluate.geordf2vec_us export
     cd ignore/geordf2vec_us && py -3.12 ../GeoRDF2Vec/geo_rdf2vec.py --file data/usa_geo_place/triples.csv --cpus 8 --walks 20 --depth 4
-    py -3.12 src/geordf2vec_us.py vectors --model ignore/geordf2vec_us/model/usa_geo_place/<run>/word2vec.model --name geordf2vec
+    py -3.12 -m geotextgraph.evaluate.geordf2vec_us vectors --model ignore/geordf2vec_us/model/usa_geo_place/<run>/word2vec.model --name geordf2vec
 """
 
 import argparse

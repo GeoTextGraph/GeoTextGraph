@@ -1,6 +1,6 @@
 """Build the link graph over all world entities, with entity-disjoint validation and test sets.
 
-Nodes are the rows of the world embedding run (build_entity_texts.py --region world), so
+Nodes are the rows of the world embedding run (data/entity_texts.py --region world), so
 node i has the vector in row i of its embeddings.npy. Edges are DBpedia ontology links
 (subject -> object) between two nodes, from mappingbased_objects_en.ttl. Only link types
 with at least --min-links links are kept; self-links and duplicates are dropped.
@@ -10,7 +10,7 @@ out for validation and for test: their links leave the training graph and become
 targets, so evaluation measures how the model links entities it has never seen linked.
 
 Usage:
-    python src/build_world_graph.py --embeddings embeddings/qwen3-0.6b_world --out graph/world
+    python -m geotextgraph.data.world_graph --embeddings embeddings/qwen3-0.6b_world --out graph/world
 """
 
 import argparse
@@ -21,7 +21,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from build_entity_texts import DBO, PLACE_RELATIONS, triples
+from geotextgraph.data.entity_texts import DBO, PLACE_RELATIONS, triples
 
 DBR_PREFIX = b"<http://dbpedia.org/resource/"
 DBO_PREFIX = b"<" + DBO.encode()

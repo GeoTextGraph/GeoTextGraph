@@ -13,7 +13,7 @@ step; evaluation runs the GNN one layer at a time over chunks of entities and ra
 answer among all entities; texts are stored as flat token arrays; the vectors of each
 round are saved as .npy files that checkpoints refer to.
 
-    python src/train_qwen_gnn_world.py --graph graph/world --embeddings embeddings/qwen3-0.6b_world \
+    python -m geotextgraph.train.qwen_gnn_world --graph graph/world --embeddings embeddings/qwen3-0.6b_world \
         --model models/qwen/Qwen3-Embedding-0.6B --out runs/world_qwen_gnn
 
 A stopped run continues from its last checkpoint when started again with the same --out.
@@ -36,8 +36,7 @@ import torch
 from torch import nn
 from transformers import AutoModel, AutoTokenizer
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from models import ComplExDecoder, EntityGraphEncoder  # noqa: E402
+from geotextgraph.model.gnn import ComplExDecoder, EntityGraphEncoder
 
 START = time.time()
 

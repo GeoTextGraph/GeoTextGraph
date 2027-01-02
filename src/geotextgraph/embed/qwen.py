@@ -1,7 +1,7 @@
 """Embed entity texts with a frozen Qwen3-Embedding-0.6B model.
 
-Run from the repository root after build_entity_texts.py:
-    python src/embed_entities.py
+Run from the repository root after data/entity_texts.py:
+    python -m geotextgraph.embed.qwen
 
 Vectors are written in chunks, so an interrupted run resumes where it stopped.
 Outputs in the run directory:

@@ -1,7 +1,7 @@
 """Offline ablation of text- and degree-weighted flooding and inspection of trained spatial weights.
 
 Usage:
-    python src/eval_flooding.py
+    python -m geotextgraph.evaluate.flooding
 """
 
 import argparse
@@ -11,8 +11,8 @@ from pathlib import Path
 import torch
 from torch import nn
 
-from build_graph import load_features
-from geo_encoding import EARTH_RADIUS_KM, compute_uncertainty_aware_flooding
+from geotextgraph.data.graph import load_features
+from geotextgraph.model.geo_encoding import EARTH_RADIUS_KM, compute_uncertainty_aware_flooding
 
 
 def haversine_km(c1, c2):

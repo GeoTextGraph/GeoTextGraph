@@ -2,7 +2,7 @@
 
 This document lists the fields embedded for each entity and how each field is converted to text. It describes the chosen **rich serialization without coordinates** (`rich-no-coordinates-v1`), used with Qwen3-Embedding-0.6B.
 
-The texts are built by `src/build_entity_texts.py` and embedded by `src/embed_entities.py`.
+The texts are built by `src/geotextgraph/data/entity_texts.py` and embedded by `src/geotextgraph/embed/qwen.py`.
 
 ## Entity set
 
