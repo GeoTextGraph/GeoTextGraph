@@ -73,10 +73,18 @@ def distance_km(predicted, target):
 def summarize(errors):
     errors = errors.double()
     result = {"entities": len(errors), "mean_km": errors.mean().item(), "median_km": errors.median().item(),
-              "p90_km": errors.quantile(0.9).item()}
+              "p90_km": errors.quantile(0.9).item(),
+              "rmse_km": errors.square().mean().sqrt().item()}   # the regression metric of the GeoRDF2Vec paper
     for km in THRESHOLDS_KM:
         result[f"within_{km}km"] = (errors <= km).double().mean().item()
     return result
+
+
+def mlp(inputs, hidden, dropout, outputs):
+    """The probe on frozen vectors: LayerNorm, two GELU hidden layers with dropout, linear output."""
+    return nn.Sequential(
+        nn.LayerNorm(inputs), nn.Linear(inputs, hidden), nn.GELU(), nn.Dropout(dropout),
+        nn.Linear(hidden, hidden), nn.GELU(), nn.Dropout(dropout), nn.Linear(hidden, outputs))
 
 
 def train(x, y, split, args, log, device=None):
@@ -84,9 +92,7 @@ def train(x, y, split, args, log, device=None):
     torch.manual_seed(args.seed)
     if device.type == "cuda":
         torch.cuda.manual_seed_all(args.seed)
-    model = nn.Sequential(
-        nn.LayerNorm(x.shape[1]), nn.Linear(x.shape[1], args.hidden), nn.GELU(), nn.Dropout(args.dropout),
-        nn.Linear(args.hidden, args.hidden), nn.GELU(), nn.Dropout(args.dropout), nn.Linear(args.hidden, 3)).to(device)
+    model = mlp(x.shape[1], args.hidden, args.dropout, 3).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, args.epochs)
     x_dev, y_dev = x.to(device), y.to(device)

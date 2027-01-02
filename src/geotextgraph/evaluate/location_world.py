@@ -11,9 +11,13 @@ Feature sets (rows are graph nodes):
     qwen_gnn            Qwen + graph transformer on the training graph: the held-out
                         entities' own links are hidden, as during link prediction
     qwen_gnn_all_links  Qwen + graph transformer with all links, including the held-out ones
+    rdf2vec             RDF2Vec baseline (train/rdf2vec.py --no-geo); zeros for entities no walk reached
+    geordf2vec          GeoRDF2Vec baseline (train/rdf2vec.py); zeros for entities no walk reached
+The first four are the default.
 
 Usage on Eagle (from geotextgraph/):
     .venv/bin/python -m geotextgraph.evaluate.location_world
+    .venv/bin/python -m geotextgraph.evaluate.location_world --features rdf2vec geordf2vec --out runs/world_location_rdf2vec
 """
 
 import argparse
@@ -32,7 +36,10 @@ FEATURES = {
     "qwen_lora": "runs/world_qwen_gnn/qwen_vectors_best.npy",
     "qwen_gnn": "runs/world_qwen_gnn/entity_embeddings.npy",
     "qwen_gnn_all_links": "runs/world_qwen_gnn/entity_embeddings_all_links.npy",
+    "rdf2vec": "runs/world_rdf2vec/entity_embeddings.npy",
+    "geordf2vec": "runs/world_geordf2vec/entity_embeddings.npy",
 }
+DEFAULT_FEATURES = ["qwen", "qwen_lora", "qwen_gnn", "qwen_gnn_all_links"]
 # (south, north, west, east); Europe as in data/entity_texts.py, the USA as three boxes.
 REGION_BOXES = {
     "europe": [(34, 82, -32, 60)],
@@ -49,7 +56,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--graph", type=Path, default=Path("graph/world"))
     parser.add_argument("--entities", type=Path, default=Path("embeddings/qwen3-0.6b_world/entities.parquet"))
-    parser.add_argument("--features", nargs="+", default=list(FEATURES), choices=list(FEATURES))
+    parser.add_argument("--features", nargs="+", default=DEFAULT_FEATURES, choices=list(FEATURES))
     parser.add_argument("--out", type=Path, default=Path("runs/world_location"))
     parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--batch-size", type=int, default=256)
