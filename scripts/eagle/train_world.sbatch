@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Train Qwen3-Embedding-0.6B (LoRA) and the graph transformer on the world graph
-# (src/train_qwen_gnn_world.py). Extra arguments are passed on, e.g.:
+# (src/geotextgraph/train/qwen_gnn_world.py). Extra arguments are passed on, e.g.:
 #   sbatch -D logs code/scripts/eagle/train_world.sbatch --out runs/world_qwen_gnn
 #   sbatch -D logs --time=01:30:00 code/scripts/eagle/train_world.sbatch --out runs/world_benchmark --benchmark
 # Submitting the same --out again continues from the last checkpoint.
@@ -15,9 +15,10 @@
 set -euo pipefail
 GTG_DIR=${GTG_DIR:-$HOME/pl1200-01/project_data/$USER/geotextgraph}
 cd "$GTG_DIR"
+export PYTHONPATH="$GTG_DIR/code/src"
 export HF_HUB_OFFLINE=1 PYTORCH_ALLOC_CONF=expandable_segments:True
 echo "$(date +%T) job $SLURM_JOB_ID on $(hostname)"
 nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
-.venv/bin/python code/src/train_qwen_gnn_world.py --graph graph/world --embeddings embeddings/qwen3-0.6b_world \
+.venv/bin/python -m geotextgraph.train.qwen_gnn_world --graph graph/world --embeddings embeddings/qwen3-0.6b_world \
     --model models/qwen/Qwen3-Embedding-0.6B "$@"
 echo "$(date +%T) done"

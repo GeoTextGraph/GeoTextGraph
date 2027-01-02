@@ -1,8 +1,8 @@
 """Build Qwen input texts for DBpedia entities: US or European places with coordinates, or the whole world.
 
 Run from the repository root:
-    python src/build_entity_texts.py
-    python src/build_entity_texts.py --neighbours-of ignore/embeddings/qwen3-0.6b_usa_geo/entities.parquet \
+    python -m geotextgraph.data.entity_texts
+    python -m geotextgraph.data.entity_texts --neighbours-of ignore/embeddings/qwen3-0.6b_usa_geo/entities.parquet \
         --out ignore/embeddings/qwen3-0.6b_usa_geo_neighbours/entities.parquet
 
 The second form selects graph neighbours outside the core set instead: entities linked

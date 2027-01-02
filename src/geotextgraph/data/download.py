@@ -1,8 +1,8 @@
 """Download and decompress the DBpedia 2016-04 English TTL files used by the pipeline.
 
 Usage:
-    python src/download_dbpedia.py
-    python src/download_dbpedia.py --out data/dbpedia --keep-archives
+    python -m geotextgraph.data.download
+    python -m geotextgraph.data.download --out data/dbpedia --keep-archives
 """
 
 import argparse

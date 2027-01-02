@@ -7,8 +7,8 @@ test entities: their edges are removed from the training graph and become the
 targets, so evaluation measures how the model places entities it has never seen.
 
 Usage:
-    python src/build_graph.py
-    python src/build_graph.py --region europe --max-holdout-links 500
+    python -m geotextgraph.data.graph
+    python -m geotextgraph.data.graph --region europe --max-holdout-links 500
 """
 
 import argparse
@@ -22,7 +22,7 @@ import numpy as np
 import pandas as pd
 import torch
 
-from build_entity_texts import PLACE_RELATIONS, REGIONS, iri, triples
+from geotextgraph.data.entity_texts import PLACE_RELATIONS, REGIONS, iri, triples
 
 RUNS = {
     region: {

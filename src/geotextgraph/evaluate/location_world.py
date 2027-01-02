@@ -1,8 +1,8 @@
 """Predict latitude and longitude of world entities from their vectors and measure the error in km.
 
-The same MLP and training as src/train_location_regressor.py (point on the unit sphere,
+The same MLP and training as src/geotextgraph/evaluate/location.py (point on the unit sphere,
 great-circle loss, epoch chosen on validation), on the world graph of
-src/build_world_graph.py: train on training entities with coordinates, select on the
+src/geotextgraph/data/world_graph.py: train on training entities with coordinates, select on the
 held-out validation entities, report on the held-out test entities.
 
 Feature sets (rows are graph nodes):
@@ -13,7 +13,7 @@ Feature sets (rows are graph nodes):
     qwen_gnn_all_links  Qwen + graph transformer with all links, including the held-out ones
 
 Usage on Eagle (from geotextgraph/):
-    .venv/bin/python code/src/train_location_regressor_world.py
+    .venv/bin/python -m geotextgraph.evaluate.location_world
 """
 
 import argparse
@@ -25,7 +25,7 @@ import numpy as np
 import pandas as pd
 import torch
 
-from train_location_regressor import distance_km, summarize, to_degrees, to_unit, train
+from geotextgraph.evaluate.location import distance_km, summarize, to_degrees, to_unit, train
 
 FEATURES = {
     "qwen": "embeddings/qwen3-0.6b_world/embeddings.npy",
@@ -33,7 +33,7 @@ FEATURES = {
     "qwen_gnn": "runs/world_qwen_gnn/entity_embeddings.npy",
     "qwen_gnn_all_links": "runs/world_qwen_gnn/entity_embeddings_all_links.npy",
 }
-# (south, north, west, east); Europe as in build_entity_texts.py, the USA as three boxes.
+# (south, north, west, east); Europe as in data/entity_texts.py, the USA as three boxes.
 REGION_BOXES = {
     "europe": [(34, 82, -32, 60)],
     "usa": [(24.5, 49.5, -125, -66.9), (51, 72, -180, -129), (18.5, 22.5, -161, -154)],

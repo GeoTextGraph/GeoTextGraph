@@ -6,7 +6,7 @@ accuracy, macro F1 and MCC. Logistic regression and the majority class are refer
 Test-set uncertainty is a 95% bootstrap interval.
 
 Needs gensim, xgboost and optuna (Python 3.12 environment):
-    py -3.12 src/evaluate_geordf2vec_dmg777k.py
+    py -3.12 -m geotextgraph.evaluate.dmg777k
 """
 
 import argparse

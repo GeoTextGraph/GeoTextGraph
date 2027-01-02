@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Latitude/longitude regressor on the world vectors (src/train_location_regressor_world.py).
+# Latitude/longitude regressor on the world vectors (src/geotextgraph/evaluate/location_world.py).
 # Extra arguments are passed on, e.g.:
 #   sbatch -D logs code/scripts/eagle/location_world.sbatch
 #   sbatch -D logs code/scripts/eagle/location_world.sbatch --features qwen qwen_gnn
@@ -13,7 +13,8 @@
 set -euo pipefail
 GTG_DIR=${GTG_DIR:-$HOME/pl1200-01/project_data/$USER/geotextgraph}
 cd "$GTG_DIR"
+export PYTHONPATH="$GTG_DIR/code/src"
 export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK
 echo "$(date +%T) job $SLURM_JOB_ID on $(hostname)"
-.venv/bin/python code/src/train_location_regressor_world.py "$@"
+.venv/bin/python -m geotextgraph.evaluate.location_world "$@"
 echo "$(date +%T) done"

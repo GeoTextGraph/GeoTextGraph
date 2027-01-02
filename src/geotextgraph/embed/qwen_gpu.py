@@ -1,11 +1,11 @@
 """Embed entity texts with Qwen3-Embedding-0.6B on GPUs, for millions of entities.
 
-Gives the same kind of vectors as embed_entities.py: raw last-token vectors, not normalized,
+Gives the same kind of vectors as embed/qwen.py: raw last-token vectors, not normalized,
 no instruction prefix. They are computed in bfloat16 on the GPU and stored as float32.
 
 Rows are split into fixed parts that are saved one by one, so a stopped job resumes, and
 several jobs (for example a Slurm array) can share the work:
-    python src/embed_entities_gpu.py --run-dir DIR --model MODEL_DIR --task 0 --tasks 4
+    python -m geotextgraph.embed.qwen_gpu --run-dir DIR --model MODEL_DIR --task 0 --tasks 4
 Each task takes the parts whose number modulo --tasks equals --task. The task that finishes
 last joins all parts into DIR/embeddings.npy and writes DIR/meta.json.
 

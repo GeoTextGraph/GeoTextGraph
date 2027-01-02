@@ -19,7 +19,7 @@ import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
-from geo_encoding import (
+from geotextgraph.model.geo_encoding import (
     Sphere2VecEncoder,
     compute_edge_spatial_features,
     compute_uncertainty_aware_flooding,
